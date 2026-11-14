@@ -8,13 +8,14 @@
 #include <windows.h>
 
 #include <algorithm>
-#include <atomic>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 
 #include <toml++/toml.hpp>
 
 #include "app/app.h"
+#include "audio/audio.h"
 #include "core/log.h"
 
 namespace app {
@@ -49,12 +50,17 @@ void Load() {
     s.fps_cap = t["fps_cap"].value_or(s.fps_cap);
     s.vsync = t["vsync"].value_or(s.vsync);
     s.aniso = t["anisotropic_filtering"].value_or(s.aniso);
+    s.custom_textures = t["custom_textures"].value_or(s.custom_textures);
+    s.dump_textures = t["dump_textures"].value_or(s.dump_textures);
+    s.texture_dump_format = std::min(t["texture_dump_format"].value_or(s.texture_dump_format), 1u);
     s.join_ip = t["join_ip"].value_or(s.join_ip);
+    s.audio_output = std::min(t["audio_output"].value_or(s.audio_output), audio::kOutputMono);
     for (const Option& o : kGame.options) {
         if (o.flag) *o.flag = t[o.key].value_or(*o.flag);
         else *o.value = t[o.key].value_or(*o.value);
     }
     if (kGame.load) kGame.load(&t);
+    audio::SetOutputMode(s.audio_output);
 }
 
 namespace {
@@ -68,7 +74,11 @@ toml::table Table() {
                   {"fps_cap", int64_t(s.fps_cap)},
                   {"vsync", s.vsync},
                   {"anisotropic_filtering", int64_t(s.aniso)},
-                  {"join_ip", s.join_ip}};
+                  {"custom_textures", s.custom_textures},
+                  {"dump_textures", s.dump_textures},
+                  {"texture_dump_format", int64_t(s.texture_dump_format)},
+                  {"join_ip", s.join_ip},
+                  {"audio_output", int64_t(s.audio_output)}};
     for (const Option& o : kGame.options) {
         if (o.flag) t.insert(o.key, *o.flag);
         else t.insert(o.key, int64_t(*o.value));
@@ -79,9 +89,14 @@ toml::table Table() {
 
 }  // namespace
 
+// written beside the real file and renamed over it, so a crash mid save keeps the old settings
 void Save() {
-    std::ofstream f(File());
+    std::filesystem::path tmp = File();
+    tmp += ".tmp";
+    std::ofstream f(tmp);
     f << Table() << "\n";
+    f.close();
+    if (f) MoveFileExW(tmp.c_str(), File().c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
 }
 
 void LogSettings() {
@@ -110,21 +125,36 @@ Mode Output() {
     return Desktop();
 }
 
-bool Widescreen() {
-    // asked per frame and per HUD quad: the desktop mode lookup only runs when the resolution setting changes
-    static std::atomic<uint64_t> key{~0ull};
-    static std::atomic<bool> wide{true};
+// Output for every frame: the desktop mode lookup reads the registry, so it runs again only when the resolution
+// setting or the window's monitor changes
+Mode CachedOutput() {
+    struct Key {
+        uint32_t width;
+        uint32_t height;
+        HMONITOR monitor;
+        bool operator==(const Key&) const = default;
+    };
+    static std::mutex lock;
+    static Key key{};
+    static Mode mode{};
     const Settings& s = Get();
-    uint64_t k = uint64_t(s.width) << 32 | s.height;
-    if (key.exchange(k) != k) {
-        Mode m = Output();
-        wide = m.width * 2 >= m.height * 3;  // 3:2 or wider
+    Key now{s.width, s.height, MonitorFromWindow(static_cast<HWND>(Window()), MONITOR_DEFAULTTOPRIMARY)};
+    std::lock_guard<std::mutex> guard(lock);
+    if (!(now == key) || !mode.height) {
+        key = now;
+        mode = Output();
     }
-    return wide;
+    return mode;
+}
+
+// asked per frame and per HUD quad: CachedOutput costs a monitor lookup, the registry only on a change
+bool Widescreen() {
+    Mode m = CachedOutput();
+    return m.width * 2 >= m.height * 3;  // 3:2 or wider
 }
 
 float RenderScale(uint32_t guest_height) {
-    float h = Output().height * (Get().render_percent / 100.0f);
+    float h = CachedOutput().height * (Get().render_percent / 100.0f);
     return guest_height ? std::max(h / guest_height, 0.1f) : 1.0f;
 }
 
