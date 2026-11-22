@@ -248,16 +248,6 @@ void NoteLightBank(uint32_t first, uint32_t count) {
     for (uint32_t i = 0; i < kLightBankCount; i++)
         std::memcpy(g_light_bank[i].data(), g_state.vsc[kLightBank[i]].data(), sizeof(g_light_bank[i]));
     g_light_bank_valid = true;
-    // TEMP m1: the terrain programs read c[121..126] too; log the whole reserved bank at the snapshot
-    static std::atomic<int> logged{0};
-    if (logged.fetch_add(1) < 4) {
-        char buf[512];
-        int n = std::snprintf(buf, sizeof(buf), "m1: light bank at sun write:");
-        for (uint32_t r = 121; r <= 130 && n < int(sizeof(buf)) - 40; r++)
-            n += std::snprintf(buf + n, sizeof(buf) - n, " c%u=(%.3f %.3f %.3f %.3f)", r, g_state.vsc[r][0],
-                               g_state.vsc[r][1], g_state.vsc[r][2], g_state.vsc[r][3]);
-        LOGE("%s", buf);
-    }
 }
 
 // a program draw about to run: the zero bank slots get the prepass values back, the title's own kept
@@ -273,66 +263,10 @@ void RestoreLightBank() {
 void SyncDeferred() {
     // deferred states live in the title's memory, the inline SetRenderState and SetTextureStageState write them
     for (uint32_t i = gpu::kRsDeferredFirst; i < gpu::kRsComplexFirst; i++) g_state.rs[i] = R32(kRenderState + i * 4);
-    // TEMP m1: what does the guest table hold for the fog slots?
-    {
-        static std::atomic<int> logged{0};
-        if (logged.fetch_add(1) < 3) {
-            char buf[300];
-            int n = 0;
-            for (uint32_t i = 90; i <= 100; i++)
-                n += std::snprintf(buf + n, sizeof(buf) - n, " [%u]=%08X", i, R32(kRenderState + i * 4));
-            LOGE("m1: RS table%s", buf);
-        }
-    }
     for (int s = 0; s < 4; s++)
         for (uint32_t i = 0; i < gpu::kTssBumpEnvMat00; i++) g_state.tss[s][i] = R32(kTextureState + (s * kStageStates + i) * 4);
-    // TEMP m1: the fixed-pipeline effects (wakes/vortices): which lighting states do they actually use?
-    if (g_state.vs_handle == 0x143u || g_state.vs_handle == 0x144u) {
-        static std::atomic<int> logged{0};
-        if (logged.fetch_add(1) < 6)
-            LOGE("m1: fx draw vs %X lighting %X colorvertex %X ambient %08X src %X/%X material amb (%.3f %.3f %.3f) diff (%.3f %.3f %.3f %.3f) lighten %X",
-                 g_state.vs_handle, g_state.rs[gpu::kRsLighting], g_state.rs[gpu::kRsColorVertex],
-                 g_state.rs[gpu::kRsAmbient], g_state.rs[gpu::kRsDiffuseMaterialSource],
-                 g_state.rs[gpu::kRsEmissiveMaterialSource], g_state.material[8], g_state.material[9],
-                 g_state.material[10], g_state.material[0], g_state.material[1], g_state.material[2],
-                 g_state.material[3], g_state.light_enable);
-    }
-    // TEMP UI: the font/menu sprite sheet draw — does the title disable colorvertex?
-    if (g_state.vs_handle == 0x244u) {
-        static std::atomic<int> logged{0};
-        if (logged.fetch_add(1) < 8)
-            LOGE("UI: font draw colorvertex %X ck-op %X ck-color %08X", g_state.rs[gpu::kRsColorVertex],
-                 g_state.tss[0][gpu::kTssColorKeyOp], g_state.tss[0][gpu::kTssColorKeyColor]);
-    }
-    // TEMP m1: fog state and sea-program constants (shimmer animation) at scene draws
-    if (g_state.vs_handle == 0x143u) {
-        static std::atomic<int> logged{0};
-        if (logged.fetch_add(1) < 2)
-            LOGE("m1: fog rs: enable %X tablemode %X start %08X end %08X density %08X rangefog %X fogcolor %08X",
-                 g_state.rs[gpu::kRsFogEnable], g_state.rs[gpu::kRsFogTableMode], g_state.rs[gpu::kRsFogStart],
-                 g_state.rs[gpu::kRsFogEnd], g_state.rs[gpu::kRsFogDensity], g_state.rs[gpu::kRsRangeFogEnable],
-                 g_state.rs[gpu::kRsFogColor]);
-    }
     if ((g_state.vs_handle & 1) && g_state.vs && !g_state.vs->program.empty()) {
         RestoreLightBank();
-        // TEMP m1: a program draw with no bank values at all (the fleet cutscene): what light state is there?
-        static std::atomic<int> logged{0};
-        const auto& v = g_state.vsc[122];
-        if (!v[0] && !v[1] && !v[2] && !v[3] && logged.fetch_add(1) < 3) {
-            char buf[640];
-            int n = std::snprintf(buf, sizeof(buf),
-                                  "m1: program draw with empty bank, vs %08X lighting %X light_enable %X ambient (%.3f %.3f %.3f) material (%.3f %.3f %.3f)",
-                                  g_state.vs_handle, g_state.rs[gpu::kRsLighting], g_state.light_enable,
-                                  g_state.material[8], g_state.material[9], g_state.material[10], g_state.material[0],
-                                  g_state.material[1], g_state.material[2]);
-            for (uint32_t l = 0; l < 2; l++)
-                n += std::snprintf(buf + n, sizeof(buf) - n, " L%u(type %X pos %.2f %.2f %.2f dir %.2f %.2f %.2f diff %.2f %.2f %.2f)",
-                                   l, g_state.lights[l][0], g_state.lights[l][13], g_state.lights[l][14],
-                                   g_state.lights[l][15], g_state.lights[l][17], g_state.lights[l][18],
-                                   g_state.lights[l][19], g_state.lights[l][1], g_state.lights[l][2],
-                                   g_state.lights[l][3]);
-            LOGE("%s", buf);
-        }
     }
 }
 
@@ -836,14 +770,6 @@ HLE_STDCALL(D3DDevice_SetScissors, 3) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     g_state.scissor_count = std::min<uint32_t>(a[0], 8);
     for (uint32_t i = 0; i < g_state.scissor_count * 4; i++) g_state.scissors[i] = R32(a[2] + i * 4);
-    // TEMP UI: trace scissor rects the guest sets — the backend applies them unconditionally
-    if (g_state.scissor_count) {
-        static std::atomic<int> n{0};
-        if (n.fetch_add(1) < 24)
-            LOGE("UI: SetScissors count %u rect (%u %u %u %u) vp (%u %u %u %u)", g_state.scissor_count,
-                 g_state.scissors[0], g_state.scissors[1], g_state.scissors[2], g_state.scissors[3],
-                 g_state.viewport.x, g_state.viewport.y, g_state.viewport.w, g_state.viewport.h);
-    }
     return 0;
 }
 
@@ -864,11 +790,6 @@ HLE_FASTCALL(D3DDevice_SetRenderState_Simple, 0) {
 
 HLE_STDCALL(D3DDevice_SetRenderStateNotInline, 2) {
     uint32_t rs = a[0], v = a[1];
-    // TEMP UI: log render states at/above kRsMax (dropped) — scissor-test-enable may live here
-    if (rs >= gpu::kRsMax - 16) {
-        static std::atomic<int> n{0};
-        if (n.fetch_add(1) < 80) LOGE("UI: RSNotInline rs %u val %u (max %u)", rs, v, gpu::kRsMax);
-    }
     if (rs < gpu::kRsDeferredFirst) {
         uint32_t method = R32(kSimpleEncode + rs * 4) & 0x1FFC;
         SetSimple(method, v);
@@ -953,12 +874,6 @@ HLE_STDCALL(D3DDevice_SetTransform, 2) {
 
 HLE_STDCALL(D3DDevice_SetMaterial, 1) {
     std::memcpy(g_state.material.data(), HostPtr(a[0]), 17 * 4);
-    // TEMP m1: does the game overwrite the seed with an unlit material before the wake/vortex draws?
-    static std::atomic<int> logged{0};
-    if (logged.fetch_add(1) < 8)
-        LOGE("m1: SetMaterial %08X diffuse (%.3f %.3f %.3f %.3f) emissive (%.3f %.3f %.3f %.3f)", a[0],
-             g_state.material[0], g_state.material[1], g_state.material[2], g_state.material[3], g_state.material[12],
-             g_state.material[13], g_state.material[14], g_state.material[15]);
     return 0;
 }
 
@@ -1133,11 +1048,6 @@ HLE_FASTCALL(D3DDevice_SetVertexShaderConstant1Fast, 0) {
     if (reg < 192) {
         std::memcpy(g_state.vsc[reg].data(), HostPtr(a[1]), 16);
         NoteLightBank(reg, 1);
-        // TEMP m1: c13 = hardware c109; trace the first writes of the flight/camera basis in a mission
-        static std::atomic<int> logged{0};
-        if (reg == 109 && logged.fetch_add(1) < 12)
-            LOGE("m1: c109 write %.3f %.3f %.3f %.3f", g_state.vsc[reg][0], g_state.vsc[reg][1],
-                 g_state.vsc[reg][2], g_state.vsc[reg][3]);
     }
     return 0;
 }
@@ -1419,20 +1329,6 @@ uint32_t UpVertices(const void* src, uint32_t bytes) {
 
 void DrawUp(uint32_t prim, uint32_t count, const void* vertices, uint32_t stride, const uint16_t* indices = nullptr) {
     if (!g_backend || !count || !stride) return;
-    // TEMP UI: log the raw screen positions of font quads (vs 0x244) to check the coordinate system
-    if (g_state.vs_handle == 0x244u) {
-        static std::atomic<int> n{0};
-        if (n.fetch_add(1) < 6) {
-            const uint8_t* v = static_cast<const uint8_t*>(vertices);
-            char buf[512];
-            int len = std::snprintf(buf, sizeof(buf), "UI: font quad %u count %u stride %u:", n.load(), count, stride);
-            for (uint32_t k = 0; k < std::min<uint32_t>(count, 4); k++) {
-                const float* f = reinterpret_cast<const float*>(v + k * stride);
-                len += std::snprintf(buf + len, sizeof(buf) - len, " (%.1f %.1f %.1f %.1f)", f[0], f[1], f[2], f[3]);
-            }
-            LOGE("%s", buf);
-        }
-    }
     SyncDeferred();
     // indexed: count is of indices, the ring takes the vertices up to the highest one
     uint32_t used = indices ? *std::max_element(indices, indices + count) + 1u : count;
