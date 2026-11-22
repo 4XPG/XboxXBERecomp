@@ -263,6 +263,16 @@ void RestoreLightBank() {
 void SyncDeferred() {
     // deferred states live in the title's memory, the inline SetRenderState and SetTextureStageState write them
     for (uint32_t i = gpu::kRsDeferredFirst; i < gpu::kRsComplexFirst; i++) g_state.rs[i] = R32(kRenderState + i * 4);
+    // TEMP fog diagnosis: what the guest deferred table actually holds
+    {
+        static std::atomic<int> logged{0};
+        int n = logged.fetch_add(1);
+        if (n % 500 == 0 && n < 5000)
+            LOGE("m1: fog rs enable %u mode %u start %08X end %08X density %08X color %08X",
+                 g_state.rs[gpu::kRsFogEnable], g_state.rs[gpu::kRsFogTableMode],
+                 g_state.rs[gpu::kRsFogStart], g_state.rs[gpu::kRsFogEnd],
+                 g_state.rs[gpu::kRsFogDensity], g_state.rs[gpu::kRsFogColor]);
+    }
     for (int s = 0; s < 4; s++)
         for (uint32_t i = 0; i < gpu::kTssBumpEnvMat00; i++) g_state.tss[s][i] = R32(kTextureState + (s * kStageStates + i) * 4);
     if ((g_state.vs_handle & 1) && g_state.vs && !g_state.vs->program.empty()) {
