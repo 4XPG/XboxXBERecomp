@@ -6,6 +6,7 @@
 #endif
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -50,6 +51,14 @@ uint32_t g_lo = 0, g_hi = 0;
 const X86FuncMapping* g_mappings = nullptr;
 const uint32_t* g_continuations = nullptr;
 uint32_t g_entry = 0;
+// the DLL's exported functions, so a host address in the crash log names its guest function
+struct HostFunc {
+    uint32_t rva;
+    uint32_t guest;
+};
+std::vector<HostFunc> g_host_funcs;
+uint8_t* g_module = nullptr;
+size_t g_module_size = 0;
 
 struct Export {
     const char* name = nullptr;
@@ -83,11 +92,53 @@ bool Load(const std::filesystem::path& dll) {
     g_lo = *lo;
     g_hi = *hi;
     g_entry = *entry;
+    // every recompiled function is exported as __imp__sub_XXXXXXXX: keep the ones that name a guest address
+    auto* bytes = reinterpret_cast<uint8_t*>(m);
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(bytes);
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(bytes + dos->e_lfanew);
+    g_module = bytes;
+    g_module_size = size_t(nt->OptionalHeader.SizeOfImage);
+    const IMAGE_DATA_DIRECTORY& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (dir.VirtualAddress && dir.Size) {
+        auto* ex = reinterpret_cast<IMAGE_EXPORT_DIRECTORY*>(bytes + dir.VirtualAddress);
+        auto* names = reinterpret_cast<uint32_t*>(bytes + ex->AddressOfNames);
+        auto* ordinals = reinterpret_cast<uint16_t*>(bytes + ex->AddressOfNameOrdinals);
+        auto* functions = reinterpret_cast<uint32_t*>(bytes + ex->AddressOfFunctions);
+        for (DWORD i = 0; i < ex->NumberOfNames; i++) {
+            uint32_t guest = 0;
+            if (std::sscanf(reinterpret_cast<const char*>(bytes + names[i]), "__imp__sub_%8X", &guest) == 1)
+                g_host_funcs.push_back({functions[ordinals[i]], guest});
+        }
+        std::sort(g_host_funcs.begin(), g_host_funcs.end(),
+                  [](const HostFunc& a, const HostFunc& b) { return a.rva < b.rva; });
+    }
     return true;
 }
 
 uint32_t EntryPoint() { return g_entry; }
 bool InCode(uint32_t va) { return va >= g_lo && va < g_hi; }
+
+// the guest function whose recompiled body holds host code, for naming a crash address
+bool GuestFromHost(const void* host, uint32_t& guest, uint32_t& offset) {
+#ifdef _WIN32
+    if (!g_module || g_host_funcs.empty()) return false;
+    auto address = reinterpret_cast<uintptr_t>(host), base = reinterpret_cast<uintptr_t>(g_module);
+    if (address < base || address >= base + g_module_size) return false;
+    uint32_t rva = uint32_t(address - base);
+    auto it = std::upper_bound(g_host_funcs.begin(), g_host_funcs.end(), rva,
+                               [](uint32_t r, const HostFunc& f) { return r < f.rva; });
+    if (it == g_host_funcs.begin()) return false;
+    --it;
+    guest = it->guest;
+    offset = rva - it->rva;
+    return true;
+#else
+    (void)host;
+    (void)guest;
+    (void)offset;
+    return false;
+#endif
+}
 
 void Init() {
     g_table.assign(g_hi - g_lo, nullptr);

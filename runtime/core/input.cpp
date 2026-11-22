@@ -39,13 +39,8 @@ void RemovePad(SDL_JoystickID id) {
     }
 }
 
-// once a millisecond at most, however many ports and threads read
+// guest threads only read gamepad state; SDL_PumpEvents must stay on the main thread (called in Init)
 void UpdatePads() {
-    static uint64_t last = 0;
-    uint64_t now = SDL_GetTicks();
-    if (!g_sdl || now == last) return;
-    last = now;
-    SDL_PumpEvents();
     SDL_Event e;
     while (SDL_PeepEvents(&e, 1, SDL_GETEVENT, SDL_EVENT_FIRST, SDL_EVENT_LAST) == 1) {
         if (e.type == SDL_EVENT_GAMEPAD_ADDED) AddPad(e.gdevice.which);
@@ -54,6 +49,11 @@ void UpdatePads() {
 }
 
 }  // namespace
+
+// main thread only: SDL updates its device state here, Poll on a guest thread reads the result
+void Pump() {
+    if (g_sdl) SDL_PumpEvents();
+}
 
 void Init() {
     if (g_sdl) return;  // started already for the game code window
@@ -71,6 +71,7 @@ void Init() {
     }
     int v = SDL_GetVersion();
     LOGI("input: SDL %d.%d.%d", SDL_VERSIONNUM_MAJOR(v), SDL_VERSIONNUM_MINOR(v), SDL_VERSIONNUM_MICRO(v));
+    SDL_PumpEvents();  // main thread only; SDL requires it here
     std::lock_guard lock(g_lock);
     g_sdl = true;
     int count = 0;

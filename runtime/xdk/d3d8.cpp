@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <chrono>
 #include <map>
 #include <thread>
@@ -113,8 +114,11 @@ constexpr hle::Va kDevicePtr = SYM(D3D_pDevice);
 constexpr hle::Va kIndexData = SYM(D3D_IndexData);  // index data base the inline draws read
 constexpr hle::Va kDirtyFlags = SYM(D3D_DirtyFlags);
 constexpr hle::Va kTextureState = SYM(D3D_DeferredTextureState);  // [4][32]
-constexpr hle::Va kRenderState = SYM(D3D_RenderState);            // [166]
-constexpr hle::Va kStreams = SYM(D3D_Streams);                    // [16] stride, offset, buffer
+constexpr hle::Va kRenderState = SYM(D3D_RenderState);            // the library's readback table
+// it ends where the XDK's own stream array begins: D3DDevice_SetStreamSource reads its slots from
+// D3D_Streams+8 (kRenderState+148*4), so the table holds 148 states; complex states past it are not kept there
+constexpr uint32_t kRenderStateCount = (SYM(D3D_Streams) - SYM(D3D_RenderState)) / 4 + 2;
+constexpr hle::Va kStreams = SYM(D3D_Streams) + 8;  // [16] stride, offset, buffer, the XDK's own base
 constexpr hle::Va kSimpleEncode = SYM(D3D_SimpleRenderStateEncode);
 
 // CDevice fields mirrored so the recompiled getters and resource code see what the XDK would
@@ -224,11 +228,112 @@ uint32_t NewSurface(uint32_t w, uint32_t h, uint32_t fmt, uint32_t bpp) {
     return hdr;
 }
 
+// The title's programmable vertex shaders read the fixed-function light and material state from the Xbox reserved
+// hardware vertex-constant bank (c[123], c[126], c[127], c[130], c[134], c[137], c[138]). The console's runtime
+// keeps that bank filled for its fixed pipeline; this runtime synthesises the state into its own draw cbuffer
+// instead, so a program reading the bank finds zeros and computes a black vertex colour. The title writes the bank
+// itself once per frame for the fixed-function prepass - a bright sun colour in c[127] - and that is the moment its
+// whole scene lighting is in the bank. Keep a copy of it then, and before a program draw refill the slots the title
+// has since cleared to zero, so its programs read a lit scene like they do on the console.
+constexpr uint32_t kLightBank[] = {120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 134, 137, 138};
+constexpr uint32_t kLightBankCount = sizeof(kLightBank) / sizeof(kLightBank[0]);
+std::array<std::array<float, 4>, kLightBankCount> g_light_bank{};
+bool g_light_bank_valid = false;
+
+// a register range the title just wrote: a bright sun colour marks the prepass lighting setup
+void NoteLightBank(uint32_t first, uint32_t count) {
+    if (first > 127 || 127 >= first + count) return;
+    const auto& sun = g_state.vsc[127];
+    if (sun[0] <= 1.0f && sun[1] <= 1.0f && sun[2] <= 1.0f) return;
+    for (uint32_t i = 0; i < kLightBankCount; i++)
+        std::memcpy(g_light_bank[i].data(), g_state.vsc[kLightBank[i]].data(), sizeof(g_light_bank[i]));
+    g_light_bank_valid = true;
+    // TEMP m1: the terrain programs read c[121..126] too; log the whole reserved bank at the snapshot
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1) < 4) {
+        char buf[512];
+        int n = std::snprintf(buf, sizeof(buf), "m1: light bank at sun write:");
+        for (uint32_t r = 121; r <= 130 && n < int(sizeof(buf)) - 40; r++)
+            n += std::snprintf(buf + n, sizeof(buf) - n, " c%u=(%.3f %.3f %.3f %.3f)", r, g_state.vsc[r][0],
+                               g_state.vsc[r][1], g_state.vsc[r][2], g_state.vsc[r][3]);
+        LOGE("%s", buf);
+    }
+}
+
+// a program draw about to run: the zero bank slots get the prepass values back, the title's own kept
+void RestoreLightBank() {
+    if (!g_light_bank_valid) return;
+    for (uint32_t i = 0; i < kLightBankCount; i++) {
+        const auto& v = g_state.vsc[kLightBank[i]];
+        if (v[0] || v[1] || v[2] || v[3]) continue;
+        std::memcpy(g_state.vsc[kLightBank[i]].data(), g_light_bank[i].data(), sizeof(g_light_bank[i]));
+    }
+}
+
 void SyncDeferred() {
     // deferred states live in the title's memory, the inline SetRenderState and SetTextureStageState write them
     for (uint32_t i = gpu::kRsDeferredFirst; i < gpu::kRsComplexFirst; i++) g_state.rs[i] = R32(kRenderState + i * 4);
+    // TEMP m1: what does the guest table hold for the fog slots?
+    {
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1) < 3) {
+            char buf[300];
+            int n = 0;
+            for (uint32_t i = 90; i <= 100; i++)
+                n += std::snprintf(buf + n, sizeof(buf) - n, " [%u]=%08X", i, R32(kRenderState + i * 4));
+            LOGE("m1: RS table%s", buf);
+        }
+    }
     for (int s = 0; s < 4; s++)
         for (uint32_t i = 0; i < gpu::kTssBumpEnvMat00; i++) g_state.tss[s][i] = R32(kTextureState + (s * kStageStates + i) * 4);
+    // TEMP m1: the fixed-pipeline effects (wakes/vortices): which lighting states do they actually use?
+    if (g_state.vs_handle == 0x143u || g_state.vs_handle == 0x144u) {
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1) < 6)
+            LOGE("m1: fx draw vs %X lighting %X colorvertex %X ambient %08X src %X/%X material amb (%.3f %.3f %.3f) diff (%.3f %.3f %.3f %.3f) lighten %X",
+                 g_state.vs_handle, g_state.rs[gpu::kRsLighting], g_state.rs[gpu::kRsColorVertex],
+                 g_state.rs[gpu::kRsAmbient], g_state.rs[gpu::kRsDiffuseMaterialSource],
+                 g_state.rs[gpu::kRsEmissiveMaterialSource], g_state.material[8], g_state.material[9],
+                 g_state.material[10], g_state.material[0], g_state.material[1], g_state.material[2],
+                 g_state.material[3], g_state.light_enable);
+    }
+    // TEMP UI: the font/menu sprite sheet draw — does the title disable colorvertex?
+    if (g_state.vs_handle == 0x244u) {
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1) < 8)
+            LOGE("UI: font draw colorvertex %X ck-op %X ck-color %08X", g_state.rs[gpu::kRsColorVertex],
+                 g_state.tss[0][gpu::kTssColorKeyOp], g_state.tss[0][gpu::kTssColorKeyColor]);
+    }
+    // TEMP m1: fog state and sea-program constants (shimmer animation) at scene draws
+    if (g_state.vs_handle == 0x143u) {
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1) < 2)
+            LOGE("m1: fog rs: enable %X tablemode %X start %08X end %08X density %08X rangefog %X fogcolor %08X",
+                 g_state.rs[gpu::kRsFogEnable], g_state.rs[gpu::kRsFogTableMode], g_state.rs[gpu::kRsFogStart],
+                 g_state.rs[gpu::kRsFogEnd], g_state.rs[gpu::kRsFogDensity], g_state.rs[gpu::kRsRangeFogEnable],
+                 g_state.rs[gpu::kRsFogColor]);
+    }
+    if ((g_state.vs_handle & 1) && g_state.vs && !g_state.vs->program.empty()) {
+        RestoreLightBank();
+        // TEMP m1: a program draw with no bank values at all (the fleet cutscene): what light state is there?
+        static std::atomic<int> logged{0};
+        const auto& v = g_state.vsc[122];
+        if (!v[0] && !v[1] && !v[2] && !v[3] && logged.fetch_add(1) < 3) {
+            char buf[640];
+            int n = std::snprintf(buf, sizeof(buf),
+                                  "m1: program draw with empty bank, vs %08X lighting %X light_enable %X ambient (%.3f %.3f %.3f) material (%.3f %.3f %.3f)",
+                                  g_state.vs_handle, g_state.rs[gpu::kRsLighting], g_state.light_enable,
+                                  g_state.material[8], g_state.material[9], g_state.material[10], g_state.material[0],
+                                  g_state.material[1], g_state.material[2]);
+            for (uint32_t l = 0; l < 2; l++)
+                n += std::snprintf(buf + n, sizeof(buf) - n, " L%u(type %X pos %.2f %.2f %.2f dir %.2f %.2f %.2f diff %.2f %.2f %.2f)",
+                                   l, g_state.lights[l][0], g_state.lights[l][13], g_state.lights[l][14],
+                                   g_state.lights[l][15], g_state.lights[l][17], g_state.lights[l][18],
+                                   g_state.lights[l][19], g_state.lights[l][1], g_state.lights[l][2],
+                                   g_state.lights[l][3]);
+            LOGE("%s", buf);
+        }
+    }
 }
 
 float ZScale(const gpu::Surface& zs) {
@@ -261,7 +366,7 @@ void UpdateViewportConstants() {
 
 void SetComplex(uint32_t rs, uint32_t v) {
     g_state.rs[rs] = v;
-    W32(kRenderState + rs * 4, v);
+    if (rs < kRenderStateCount) W32(kRenderState + rs * 4, v);
 }
 
 // The library's default render and texture stage states; its pushes land in the scratch buffer
@@ -384,6 +489,35 @@ HLE_STDCALL(Direct3D_CreateDevice, 6) {
     g_state = gpu::State{};
     gpu::MarkAllSimple();
     gpu::g_simple_tracked = true;
+    // the hardware enables every colour plane until a title turns some off; the first boot's title never
+    // writes the state, so a zero default here would blank its draws
+    g_state.simple[gpu::kMColorWriteEnable >> 2] = 0xFFFFFFFFu;
+    // The console's runtime leaves a default material and fixed-function lighting bank in the reserved vertex
+    // constants from device creation. Scenes that set no lights at all (the fleet cutscene) still have their
+    // programs read those defaults; a zero-init here renders their ships and wakes black until a title prepass
+    // happens to write the bank. Seed the same values the game's own prepass writes (captured on hardware).
+    for (int c = 0; c < 3; c++) {
+        g_state.material[c] = g_state.material[8 + c] = g_state.material[12 + c] = 0.647f;
+    }
+    // the fixed-pipeline vertex colour takes its alpha from the material's diffuse alpha (oD0.a = md.a);
+    // without it every wake quad blends as fully transparent, however bright its texture is
+    g_state.material[3] = g_state.material[15] = 1.0f;
+    static const struct {
+        uint32_t reg;
+        float v[4];
+    } kDefaultBank[] = {
+        {121, {0.0f, 1.25f, -9.583f, 0.0f}},       {122, {0.647f, 0.647f, 0.647f, 0.0f}},
+        {123, {0.051f, 0.051f, 0.051f, 0.3f}},     {124, {-0.260f, -0.225f, 0.939f, 0.3f}},
+        {125, {-1.0f, 0.5f, 0.3f, 1.42857f}},      {126, {1.1f, 1.1f, 1.1f, 0.0f}},
+        {127, {1.54f, 1.52353f, 1.52353f, 0.0f}},  {128, {0.0f, -1.0f, 0.0f, 0.0f}},
+    };
+    for (const auto& e : kDefaultBank) {
+        // only seed the internal snapshot: writing the guest-visible bank here would let the title read
+        // fixed-function values before it sets up its own constants (its physics/stat code uses them too)
+        for (uint32_t i = 0; i < kLightBankCount; i++)
+            if (kLightBank[i] == e.reg) std::memcpy(g_light_bank[i].data(), e.v, sizeof(e.v));
+    }
+    g_light_bank_valid = true;
     SetFrameBuffers("CreateDevice", a[4]);
     // 60 Hz, widescreen
     if (XDK_CDevice_DisplayFlags != xdk::kUnknown) SetDev(XDK_CDevice_DisplayFlags, 0x400000 | (app::Widescreen() ? 0x10000 : 0));
@@ -494,7 +628,6 @@ HLE_STDCALL(D3D_KickOffAndWaitForIdle, 0) {
     if (g_backend) g_backend->Flush();
     return 0;
 }
-HLE_FASTCALL(CDevice_KickOff, 0) { return 0; }
 
 HLE_STDCALL(D3DDevice_MakeSpace, 0) {
     LOG_FIRST(16, "d3d: MakeSpace from %08X, some caller still pushes hardware commands", R32(ctx.esp));
@@ -703,6 +836,14 @@ HLE_STDCALL(D3DDevice_SetScissors, 3) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     g_state.scissor_count = std::min<uint32_t>(a[0], 8);
     for (uint32_t i = 0; i < g_state.scissor_count * 4; i++) g_state.scissors[i] = R32(a[2] + i * 4);
+    // TEMP UI: trace scissor rects the guest sets — the backend applies them unconditionally
+    if (g_state.scissor_count) {
+        static std::atomic<int> n{0};
+        if (n.fetch_add(1) < 24)
+            LOGE("UI: SetScissors count %u rect (%u %u %u %u) vp (%u %u %u %u)", g_state.scissor_count,
+                 g_state.scissors[0], g_state.scissors[1], g_state.scissors[2], g_state.scissors[3],
+                 g_state.viewport.x, g_state.viewport.y, g_state.viewport.w, g_state.viewport.h);
+    }
     return 0;
 }
 
@@ -723,6 +864,11 @@ HLE_FASTCALL(D3DDevice_SetRenderState_Simple, 0) {
 
 HLE_STDCALL(D3DDevice_SetRenderStateNotInline, 2) {
     uint32_t rs = a[0], v = a[1];
+    // TEMP UI: log render states at/above kRsMax (dropped) — scissor-test-enable may live here
+    if (rs >= gpu::kRsMax - 16) {
+        static std::atomic<int> n{0};
+        if (n.fetch_add(1) < 80) LOGE("UI: RSNotInline rs %u val %u (max %u)", rs, v, gpu::kRsMax);
+    }
     if (rs < gpu::kRsDeferredFirst) {
         uint32_t method = R32(kSimpleEncode + rs * 4) & 0x1FFC;
         SetSimple(method, v);
@@ -807,6 +953,12 @@ HLE_STDCALL(D3DDevice_SetTransform, 2) {
 
 HLE_STDCALL(D3DDevice_SetMaterial, 1) {
     std::memcpy(g_state.material.data(), HostPtr(a[0]), 17 * 4);
+    // TEMP m1: does the game overwrite the seed with an unlit material before the wake/vortex draws?
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1) < 8)
+        LOGE("m1: SetMaterial %08X diffuse (%.3f %.3f %.3f %.3f) emissive (%.3f %.3f %.3f %.3f)", a[0],
+             g_state.material[0], g_state.material[1], g_state.material[2], g_state.material[3], g_state.material[12],
+             g_state.material[13], g_state.material[14], g_state.material[15]);
     return 0;
 }
 
@@ -965,7 +1117,10 @@ HLE_STDCALL(D3DDevice_SetVertexShader, 1) {
             g_state.vs = it->second;
             // constants declared with the shader load when it is selected
             for (auto& [reg, v] : it->second->constants)
-                if (reg < 192) g_state.vsc[reg] = v;
+                if (reg < 192) {
+                    g_state.vsc[reg] = v;
+                    NoteLightBank(reg, 1);
+                }
         } else {
             LOG_FIRST(8, "d3d: SetVertexShader with unknown handle %08X", h);
         }
@@ -975,25 +1130,37 @@ HLE_STDCALL(D3DDevice_SetVertexShader, 1) {
 
 HLE_FASTCALL(D3DDevice_SetVertexShaderConstant1Fast, 0) {
     uint32_t reg = a[0];
-    if (reg < 192) std::memcpy(g_state.vsc[reg].data(), HostPtr(a[1]), 16);
+    if (reg < 192) {
+        std::memcpy(g_state.vsc[reg].data(), HostPtr(a[1]), 16);
+        NoteLightBank(reg, 1);
+        // TEMP m1: c13 = hardware c109; trace the first writes of the flight/camera basis in a mission
+        static std::atomic<int> logged{0};
+        if (reg == 109 && logged.fetch_add(1) < 12)
+            LOGE("m1: c109 write %.3f %.3f %.3f %.3f", g_state.vsc[reg][0], g_state.vsc[reg][1],
+                 g_state.vsc[reg][2], g_state.vsc[reg][3]);
+    }
     return 0;
 }
 
 HLE_FASTCALL(D3DDevice_SetVertexShaderConstant1, 0) {
     uint32_t reg = a[0];
-    if (reg < 192) std::memcpy(g_state.vsc[reg].data(), HostPtr(a[1]), 16);
+    if (reg < 192) {
+        std::memcpy(g_state.vsc[reg].data(), HostPtr(a[1]), 16);
+        NoteLightBank(reg, 1);
+    }
     return 0;
 }
 
 HLE_FASTCALL(D3DDevice_SetVertexShaderConstant4, 0) {
     uint32_t reg = a[0], src = a[1];
     for (uint32_t i = 0; i < 4 && reg + i < 192; i++) std::memcpy(g_state.vsc[reg + i].data(), HostPtr(src + i * 16), 16);
-    return 0;
+    NoteLightBank(reg, 4);
 }
 
 HLE_FASTCALL(D3DDevice_SetVertexShaderConstantNotInlineFast, 1) {
     uint32_t reg = a[0], src = a[1], dwords = a[2];
     for (uint32_t i = 0; i < dwords / 4 && reg + i < 192; i++) std::memcpy(g_state.vsc[reg + i].data(), HostPtr(src + i * 16), 16);
+    NoteLightBank(reg, dwords / 4);
     return 0;
 }
 
@@ -1252,6 +1419,20 @@ uint32_t UpVertices(const void* src, uint32_t bytes) {
 
 void DrawUp(uint32_t prim, uint32_t count, const void* vertices, uint32_t stride, const uint16_t* indices = nullptr) {
     if (!g_backend || !count || !stride) return;
+    // TEMP UI: log the raw screen positions of font quads (vs 0x244) to check the coordinate system
+    if (g_state.vs_handle == 0x244u) {
+        static std::atomic<int> n{0};
+        if (n.fetch_add(1) < 6) {
+            const uint8_t* v = static_cast<const uint8_t*>(vertices);
+            char buf[512];
+            int len = std::snprintf(buf, sizeof(buf), "UI: font quad %u count %u stride %u:", n.load(), count, stride);
+            for (uint32_t k = 0; k < std::min<uint32_t>(count, 4); k++) {
+                const float* f = reinterpret_cast<const float*>(v + k * stride);
+                len += std::snprintf(buf + len, sizeof(buf) - len, " (%.1f %.1f %.1f %.1f)", f[0], f[1], f[2], f[3]);
+            }
+            LOGE("%s", buf);
+        }
+    }
     SyncDeferred();
     // indexed: count is of indices, the ring takes the vertices up to the highest one
     uint32_t used = indices ? *std::max_element(indices, indices + count) + 1u : count;
@@ -1393,6 +1574,7 @@ bool ApplyConstant(uint32_t m, uint32_t v) {
     }
     if (++g_constant_component == 4) {
         g_constant_component = 0;
+        NoteLightBank(g_constant_register, 1);
         g_constant_register++;
     }
     return true;
@@ -1402,6 +1584,7 @@ bool ApplyConstant(uint32_t m, uint32_t v) {
 // are run, constants are stored, the rest is skipped
 void Walk(uint32_t end) {
     if (!g_walk || end < g_walk || end > g_scratch_push + g_scratch_size) return;
+    uint32_t callback = 0;
     for (uint32_t p = g_walk; p + 4 <= end;) {
         // count in bits 18 to 28, bit 30 keeps the method for every value
         uint32_t head = R32(p), method = head & 0x1FFC, n = (head >> 18) & 0x7FF;
@@ -1410,11 +1593,38 @@ void Walk(uint32_t end) {
         for (uint32_t i = 0; i < n; i++, p += 4) {
             uint32_t m = head & 0x40000000 ? method : method + i * 4;
             uint32_t v = R32(p);
+            // InsertCallback leaves the routine at 0x1D8C and its context at 0x1D90; the command processor
+            // calls it as it reaches them, before the swap they were queued for
+            if (m == 0x1D8C) {
+                callback = v;
+                continue;
+            }
+            if (m == 0x1D90) {
+                if (callback && dispatch::InCode(callback)) {
+                    if (Thread* t = Current(); t && t->ctx) CallGuest(*t->ctx, callback, {v});
+                }
+                callback = 0;
+                continue;
+            }
             ApplyVisibilityMethod(m, v);
             if (!ApplyConstant(m, v)) ApplyImmediate(m, v);
         }
     }
     g_walk = end;
+}
+
+// The library pushes commands itself - a visibility test's clear, count and report request - then kicks the
+// push buffer off and polls the report without drawing again. The console's GPU runs what was pushed on its
+// own and writes the report while the title waits; the renderer here only runs pushed commands at the next
+// draw, which never comes. So a kick off runs what the library pushed, and a flush brings the renderer past
+// it, which delivers the report the title is waiting for.
+HLE_FASTCALL(CDevice_KickOff, 0) {
+    uint32_t end = Dev(kDevPush);
+    if (end == g_walk) return 0;
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    Walk(end);
+    if (g_backend) g_backend->Flush();
+    return 0;
 }
 }  // namespace
 }  // namespace d3d

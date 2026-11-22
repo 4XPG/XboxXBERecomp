@@ -1847,6 +1847,17 @@ void ReadStagePalette(const State& s, int stage, const TextureDesc& d, StagePale
     size_t bytes = (std::size(palette.colours) >> size_code) * sizeof(uint32_t);
     std::memcpy(palette.colours, kernel::HostPtr(palette.va), bytes);
     palette.hash = Hash(palette.colours, sizeof(palette.colours));
+    // TEMP UI: log the P8 palette alpha bytes for the small font texture
+    if (d.data == 0x82B51000u) {
+        static std::atomic<int> logn{0};
+        if (logn.fetch_add(1) < 3) {
+            char buf[400];
+            int len = std::snprintf(buf, sizeof(buf), "UI: palette %08X idx0..7:", d.data);
+            for (uint32_t i = 0; i < 8; i++)
+                len += std::snprintf(buf + len, sizeof(buf) - len, " %08X", palette.colours[i]);
+            LOGE("%s", buf);
+        }
+    }
 }
 
 // a texture in guest memory: made again when its layout changed, uploaded again when its bytes did
@@ -1855,6 +1866,13 @@ ID3D12Resource* D3D12Backend::BindGuestTexture(const State& s, int stage, const 
     TexInfo& info = stages.info[stage];
     StagePalette palette;
     ReadStagePalette(s, stage, d, palette);
+    // TEMP UI: trace which texture the menu quad binds and its real D3D format / palette
+    if (s.vs_handle == 0x244u) {
+        static std::atomic<int> logn{0};
+        if (logn.fetch_add(1) < 16)
+            LOGE("UI: text stage%d tex %08X fmt %02X pal %08X stage pal %08X", stage, d.data, d.format, palette.va,
+                 s.palettes[size_t(stage)]);
+    }
     const uint64_t key = uint64_t(palette.va) << 32 | d.data;
     const uint32_t* colours = palette.va ? palette.colours : nullptr;
     Tex& tx = textures_[key];
@@ -2503,6 +2521,29 @@ void D3D12Backend::CaptureInputs(const State& s, const Assembled& a, const DrawC
     fprintf(cap_, "\n     verts");
     uint32_t n = 0;
     for (int r = 0; r < 16; r++) n += (a.regs >> r) & 1;
+    // TEMP UI: log the address modes and transform flags for each stage
+    if (a.buffer_count && s.vs_handle == 0x244u) {
+        static std::atomic<int> logn{0};
+        if (logn.fetch_add(1) < 3) {
+            fprintf(cap_, " ADDR");
+            for (int i = 0; i < 4; i++)
+                fprintf(cap_, " t%d U=%u V=%u tf=%08X", i, s.tss[i][kTssAddressU], s.tss[i][kTssAddressV],
+                        s.tss[i][kTssTextureTransformFlags]);
+        }
+    }
+    // TEMP UI: log raw stream-0 floats to see screen-space positions (all FVF draws)
+    if (a.buffer_count && a.buffers[0].src) {
+        const auto& buf = a.buffers[0];
+        const uint8_t* raw = a.gathered[0].empty() ? buf.src : a.gathered[0].data();
+        uint32_t stride = buf.stride ? buf.stride : 32;
+        fprintf(cap_, " RAW n=%u bc=%u pre=%d stride=%u:", n, a.buffer_count, int(a.pretransformed), stride);
+        for (uint32_t v = 0; v < std::min<uint32_t>(4, a.vertex_count ? a.vertex_count : a.draw_count); v++) {
+            const float* f = reinterpret_cast<const float*>(raw + v * stride);
+            fprintf(cap_, " [");
+            for (uint32_t k = 0; k < 9; k++) fprintf(cap_, " %g", f[k]);
+            fprintf(cap_, " ]");
+        }
+    }
     for (size_t v = 0; v < std::min<size_t>(4, n ? a.vertices.size() / (n * 4) : 0); v++) {
         fprintf(cap_, " [");
         for (uint32_t k = 0; k < n * 4; k++) fprintf(cap_, " %g", a.vertices[v * n * 4 + k]);
@@ -2647,6 +2688,13 @@ void D3D12Backend::SetViewportScissor(const State& s, uint32_t gw) {
     }
     D3D12_RECT rect{std::clamp<LONG>(x0, 0, LONG(W)), std::clamp<LONG>(y0, 0, LONG(H)),
                     std::clamp<LONG>(x1, 0, LONG(W)), std::clamp<LONG>(y1, 0, LONG(H))};
+    // TEMP UI: log when the applied scissor is smaller than the full target
+    if (s.scissor_count && (rect.left > 0 || rect.top > 0 || rect.right < W || rect.bottom < H)) {
+        static std::atomic<int> n{0};
+        if (n.fetch_add(1) < 24)
+            LOGE("UI: scissor applied (%ld %ld %ld %ld) target %.0fx%.0f gw %u vp (%u %u %u %u)", rect.left,
+                 rect.top, rect.right, rect.bottom, W, H, gw, s.viewport.x, s.viewport.y, s.viewport.w, s.viewport.h);
+    }
     bool same = binds_.rasterizer && !std::memcmp(&vp, &binds_.viewport, sizeof(vp)) &&
                 !std::memcmp(&rect, &binds_.scissor, sizeof(rect));
     if (same) return;

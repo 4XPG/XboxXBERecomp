@@ -21,12 +21,20 @@ constexpr hle::Va kMemoryUnitType = SYM(XPP_MemoryUnitType);
 
 std::mutex g_ports_lock;
 bool g_poller = false;
+// hardware finds the pads a moment after the title initialises the devices, so a pad's Current bit rises
+// only once the title's input loop is running; a title that reads Current during its own setup then sees
+// none, and opens the pad on the change the way it is built to
+constexpr auto kPadDetectDelay = std::chrono::seconds(2);
+std::chrono::steady_clock::time_point g_devices_inited{};
 
 void UpdatePorts() {
     std::lock_guard<std::mutex> lock(g_ports_lock);
     uint32_t cur = 0;
-    for (int p = 0; p < 4; p++)
-        if (input::Poll(p).connected) cur |= 1u << p;
+    if (g_devices_inited == std::chrono::steady_clock::time_point{} ||
+        std::chrono::steady_clock::now() - g_devices_inited >= kPadDetectDelay) {
+        for (int p = 0; p < 4; p++)
+            if (input::Poll(p).connected) cur |= 1u << p;
+    }
     uint32_t old = R32(kGamepadType + XDK_XPP_Current);
     if (cur != old) {
         W32(kGamepadType + XDK_XPP_Changed, R32(kGamepadType + XDK_XPP_Changed) | (cur ^ old));
@@ -54,7 +62,8 @@ HLE_STDCALL(XInitDevices, 2) {
     W32(kGamepadType + XDK_XPP_Current, 0);
     W32(kGamepadType + XDK_XPP_Changed, 0);
     W32(kGamepadType + XDK_XPP_Previous, 0);
-    if (HAS(XPP_MemoryUnitType)) {  // titles without memory unit support have no record
+    g_devices_inited = std::chrono::steady_clock::now();
+    if constexpr (HAS_XPP_MemoryUnitType != 0) {  // titles without memory unit support have no record
         W32(kMemoryUnitType + XDK_XPP_Current, 0);
         W32(kMemoryUnitType + XDK_XPP_Changed, 0);
         W32(kMemoryUnitType + XDK_XPP_Previous, 0);
@@ -76,8 +85,10 @@ HLE_STDCALL(XInputOpen, 4) {
     uint32_t type = a[0], port = a[1];
     if (type != kGamepadType || port > 3) return 0;
     uint32_t h = mem::AllocSystem(16);
-    std::lock_guard<std::mutex> lock(g_ports_lock);
-    g_handles[h] = {port, 0, {}};
+    {
+        std::lock_guard<std::mutex> lock(g_ports_lock);
+        g_handles[h] = {port, 0, {}};
+    }
     return h;
 }
 

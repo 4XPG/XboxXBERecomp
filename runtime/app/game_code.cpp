@@ -619,6 +619,7 @@ void OnClick(HWND hwnd, LPARAM lp) {
 
 // a controller's A starts, B leaves and X ticks the delete box, once ready; on the press, not the hold
 void PollController(HWND hwnd) {
+    input::Pump();  // this window runs on the main thread, SDL's device state refreshes here
     static uint16_t held = 0;
     uint16_t now = input::HeldOnAnyController();
     uint16_t pressed = now & ~held;

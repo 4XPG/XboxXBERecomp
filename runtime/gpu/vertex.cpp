@@ -206,18 +206,25 @@ struct IndexBounds {
     uint32_t last = 0;
 };
 
+// a handle stands for a vertex program only when one is bound; the XDK also hands out declaration handles, and
+// titles pass FVFs that carry D3DFVF_RESERVED0, bit 0, which read as program handles
+bool HasProgram(const State& s) { return s.vs && !s.vs->program.empty(); }
+
 // the declaration's register layout, or the one an FVF handle stands for, built into fvf_layout
 const VertexShader* PickLayout(const State& s, VertexShader& fvf_layout) {
     if (!(s.vs_handle & 1)) {
         FvfInputs(s.vs_handle, fvf_layout);
         return &fvf_layout;
     }
-    return s.vs.get();
+    // a selected declaration's inputs, as the XDK's own table gives them; an unknown handle falls back to its FVF bits
+    if (s.vs) return s.vs.get();
+    FvfInputs(s.vs_handle, fvf_layout);
+    return &fvf_layout;
 }
 
-// D3DFVF: an FVF handle with position XYZRHW
+// D3DFVF: an FVF handle with position XYZRHW, bit 0 or a bound declaration notwithstanding
 bool Pretransformed(const State& s) {
-    return !(s.vs_handle & 1) && (s.vs_handle & 0xE) == 0x4;
+    return !HasProgram(s) && (s.vs_handle & 0xE) == 0x4;
 }
 
 IndexBounds IndexRange(const uint8_t* ip, uint32_t count) {

@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <chrono>
 #include <csignal>
+#include <cstdio>
 #include <cwchar>
 #include <thread>
 
@@ -27,14 +28,37 @@
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
+namespace dispatch {
+bool GuestFromHost(const void* host, uint32_t& guest, uint32_t& offset);  // cpu/dispatch.cpp
+}
+
 namespace app {
 
 namespace {
 
 HWND g_hwnd = nullptr;
 constexpr UINT kApplyDisplay = WM_APP + 1, kOpenWindow = WM_APP + 2;
+constexpr UINT_PTR kInputPumpTimer = 100;  // SDL's device state refreshes on this, the window thread
 bool g_mode_changed = false;
 bool g_apply_posted = false;  // a display apply is waiting in the queue or running
+
+// names a crash address: the module it is in, and the guest function when it is recompiled code
+void LogHostAddress(const char* label, const void* address) {
+    HMODULE module = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            static_cast<LPCWSTR>(address), &module))
+        return;
+    wchar_t file[MAX_PATH]{};
+    GetModuleFileNameW(module, file, MAX_PATH);
+    const wchar_t* name = wcsrchr(file, L'\\');
+    name = name ? name + 1 : file;
+    size_t rva = size_t(reinterpret_cast<const uint8_t*>(address) - reinterpret_cast<const uint8_t*>(module));
+    uint32_t guest = 0, offset = 0;
+    if (dispatch::GuestFromHost(address, guest, offset))
+        LOGE("  %s %ls+%zX (guest %08X+%X)", label, name, rva, guest, offset);
+    else
+        LOGE("  %s %ls+%zX", label, name, rva);
+}
 
 // crash dump in CrashDumps beside the exe
 LONG WINAPI WriteCrashDump(EXCEPTION_POINTERS* e) {
@@ -42,6 +66,14 @@ LONG WINAPI WriteCrashDump(EXCEPTION_POINTERS* e) {
     if (kernel::Thread* t = kernel::Current(); e && t && t->ctx) {
         auto* r = e->ExceptionRecord;
         LOGE("exception %08lX at %p on guest thread %X", r->ExceptionCode, r->ExceptionAddress, t->id);
+        LogHostAddress("at", r->ExceptionAddress);
+        if (void* frames[32]; USHORT n = CaptureStackBackTrace(0, 32, frames, nullptr)) {
+            for (USHORT i = 0; i < n; i++) {
+                char label[16];
+                std::snprintf(label, sizeof(label), "host[%02u]", unsigned(i));
+                LogHostAddress(label, frames[i]);
+            }
+        }
         if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->NumberParameters >= 2) {
             uint64_t va = r->ExceptionInformation[1], g = uint64_t(reinterpret_cast<uintptr_t>(kernel::g_base));
             LOGE("  %s %llX, guest %08llX", r->ExceptionInformation[0] ? "write" : "read", (unsigned long long)va,
@@ -126,6 +158,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     if (intptr_t result = 0; kGame.message && kGame.message(hwnd, msg, wp, lp, &result)) return result;
     switch (msg) {
+        case WM_TIMER:
+            if (wp == kInputPumpTimer) input::Pump();
+            break;
         case WM_KEYDOWN:
             if (wp == VK_F3) DumpThreads();
             return 0;
@@ -295,6 +330,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
                     MB_ICONERROR);
         return 1;
     }
+    // SDL's device state only moves on the window thread, so a timer drives it while the guest polls
+    SetTimer(app::g_hwnd, app::kInputPumpTimer, 8, nullptr);
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
