@@ -32,6 +32,7 @@
 #include "app/app.h"
 #include "core/diag.h"
 #include "core/log.h"
+#include "kernel/memory.h"
 #include "gpu/backend.h"
 #include "gpu/ext.h"
 #include "gpu/shaders.h"
@@ -2841,6 +2842,13 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     // stage textures, then the pixel shader made for them
     DrawTextures stages;
     if (!BindStageTexturesAndTargets(s, stages)) return;
+    // the title's 132 vertex feedback fan paints a flat disc of the scene over the exhaust; skip it
+    {
+        TextureDesc td{};
+        if (prim == 6 && count == 132 && s.textures[0] && Describe(s.textures[0], td) &&
+            td.data == mem::VirtualFromPhysical(s.rt.data))
+            return;
+    }
     PixelKey pk = MakePixelKey(s, stages.info);
     pk.quad = sh.quad;
     sh.pkey = Hash(&pk, sizeof(pk));
