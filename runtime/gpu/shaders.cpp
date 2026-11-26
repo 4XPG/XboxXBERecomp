@@ -924,7 +924,9 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
     o.tc1 = oT1;
     o.tc2 = oT2;
     o.tc3 = oT3;
-    o.fogamt = fogfactor(abs(cp.z));
+    // fog is the distance along the view direction; clip z is nonlinear in a standard projection and put the
+    // fixed-function terrain's haze far too near
+    o.fogamt = fogfactor(abs(vp.z));
     return o;
 }
 )";
