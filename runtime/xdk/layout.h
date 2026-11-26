@@ -72,6 +72,24 @@ constexpr bool AllKnown(const LayoutKey (&keys)[N]) {
 #ifndef XDK_CDevice_Textures
 #define XDK_CDevice_Textures 0xFFFFFFFFu
 #endif
+#ifndef XDK_CDevice_LightArray
+#define XDK_CDevice_LightArray 0xFFFFFFFFu
+#endif
+#ifndef XDK_CDevice_LightCount
+#define XDK_CDevice_LightCount 0xFFFFFFFFu
+#endif
+#ifndef XDK_CDevice_LightList
+#define XDK_CDevice_LightList 0xFFFFFFFFu
+#endif
+#ifndef XDK_CDevice_LightStride
+#define XDK_CDevice_LightStride 0xFFFFFFFFu
+#endif
+#ifndef XDK_CDevice_LightFlags
+#define XDK_CDevice_LightFlags 0xFFFFFFFFu
+#endif
+#ifndef XDK_CDevice_LightNext
+#define XDK_CDevice_LightNext 0xFFFFFFFFu
+#endif
 #ifndef XDK_CDevice_Palettes
 #define XDK_CDevice_Palettes 0xFFFFFFFFu
 #endif

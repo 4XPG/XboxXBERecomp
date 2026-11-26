@@ -1011,7 +1011,10 @@ std::string PixelHlsl(const PixelKey& k) {
             std::string a = f[4] <= 1 ? std::string("cur.a") : FfOp(f[4], FfArg(f[5], i, true), FfArg(f[6], i, true), FfArg(f[7], i, true), i, true);
             body += F("{ float3 c3 = saturate(%s); float c1 = saturate(%s); %s = float4(c3, c1); }\n", rgb.c_str(), a.c_str(), dst);
         }
-        body += "cur.rgb = saturate(cur.rgb + v1.rgb);\n";
+        // The title's stage cascade does not select D3DTA_SPECULAR, so its specular arrives through the console's
+        // final add. The vertex specular is a constant on some simple passes and a highlight on the aircraft, and the
+        // full add washed the aircraft out and painted the terrain, so it is added at quarter strength.
+        body += "cur.rgb = saturate(cur.rgb + v1.rgb * 0.25);\n";
         body += "float4 outc = float4(lerp(fogin.rgb, cur.rgb, fogin.a), cur.a);\n";
     }
     if (k.alphatest) body += "alphatest(outc.a);\n";

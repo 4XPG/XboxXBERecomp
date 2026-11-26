@@ -317,7 +317,8 @@ uint32_t NewSurface(uint32_t w, uint32_t h, uint32_t fmt, uint32_t bpp) {
 // itself once per frame for the fixed-function prepass - a bright sun colour in c[127] - and that is the moment its
 // whole scene lighting is in the bank. Keep a copy of it then, and before a program draw refill the slots the title
 // has since cleared to zero, so its programs read a lit scene like they do on the console.
-constexpr uint32_t kLightBank[] = {120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 134, 137, 138};
+constexpr uint32_t kLightBank[] = {120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130,
+                                     131, 132, 133, 134, 135, 136, 137, 138, 139};
 constexpr uint32_t kLightBankCount = sizeof(kLightBank) / sizeof(kLightBank[0]);
 std::array<std::array<float, 4>, kLightBankCount> g_light_bank{};
 bool g_light_bank_valid = false;
@@ -337,12 +338,39 @@ void RestoreLightBank() {
     if (!g_light_bank_valid) return;
     for (uint32_t i = 0; i < kLightBankCount; i++) {
         const auto& v = g_state.vsc[kLightBank[i]];
-        if (v[0] || v[1] || v[2] || v[3]) continue;
+        if (v[0] || v[1] || v[2] || v[3]) {
+            // the title writes the per-draw light values after the prepass; keep the newest ones, including the
+            // specular exponent in c136.w that is zero at the prepass
+            std::memcpy(g_light_bank[i].data(), v.data(), sizeof(g_light_bank[i]));
+            continue;
+        }
         std::memcpy(g_state.vsc[kLightBank[i]].data(), g_light_bank[i].data(), sizeof(g_light_bank[i]));
     }
 }
 
+// The title calls the library's own D3DDevice_SetLight/LightEnable copies, so its enabled lights are the device's
+// linked list, not the runtime's hook. Mirror that list into the draw state: the FFP shader reads the light array
+// and the enable mask.
+void SyncLights() {
+    if (XDK_CDevice_LightArray == xdk::kUnknown || XDK_CDevice_LightList == xdk::kUnknown ||
+        XDK_CDevice_LightStride == xdk::kUnknown || XDK_CDevice_LightNext == xdk::kUnknown) return;
+    uint32_t base = R32(kDevice + XDK_CDevice_LightArray);
+    uint32_t head = R32(kDevice + XDK_CDevice_LightList);
+    uint32_t mask = 0;
+    for (int n = 0; n < 8 && head && base; n++) {
+        if (head < base) break;
+        uint32_t idx = (head - base) / XDK_CDevice_LightStride;
+        if (idx < 8) {
+            std::memcpy(g_state.lights[idx].data(), HostPtr(head), 26 * 4);
+            mask |= 1u << idx;
+        }
+        head = R32(head + XDK_CDevice_LightNext);
+    }
+    g_state.light_enable = mask;
+}
+
 void SyncDeferred() {
+    SyncLights();
     // deferred states live in the title's memory, the inline SetRenderState and SetTextureStageState write them
     for (uint32_t i = 0; i < kDeferredCount; i++) {
         uint32_t canon = CanonicalDeferred(kGuestDeferredFirst + i);

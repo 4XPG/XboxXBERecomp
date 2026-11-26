@@ -12,6 +12,15 @@ CDevice_SuperSampleX      = 0x458  # D3D_UpdateProjectionViewportTransform 0x144
 CDevice_SuperSampleY      = 0x45C  # D3D_UpdateProjectionViewportTransform 0x1445C4 loads it
 CDevice_Transforms        = 0x750  # D3DDevice_SetTransform 0x13F386 copies 16 dwords to +0x750 + type * 64
 CDevice_Textures          = 0xA78  # D3DDevice_SetTexture 0x140240 reads, 0x140279 stores [stage]
+# the light array: D3DDevice_SetLight 0x13FF60 indexes it as 0x90-byte records, D3DDevice_LightEnable
+# 0x140140 keeps the enabled ones in a linked list at +0x8C and flags them at +0x68. The title calls these
+# library copies directly, so the runtime reads the list rather than relying on its own LightEnable hook.
+CDevice_LightArray        = 0x390
+CDevice_LightCount        = 0x394
+CDevice_LightList         = 0x398
+CDevice_LightStride       = 0x90
+CDevice_LightFlags        = 0x68
+CDevice_LightNext         = 0x8C
 CDevice_Palettes          = 0xA88  # D3DDevice_SetPalette 0x1403BD reads, 0x1403F5 stores [stage]
 CDevice_RenderTarget      = 0x2070 # D3DDevice_GetRenderTarget 0x13FDB5 returns it, D3DDevice_SetViewport 0x13FE0A compares it with the back buffer
 CDevice_Depth             = 0x2074 # D3DDevice_GetDepthStencilSurface 0x13FDD5 returns it, the set path 0x13FAF7 replaces it
