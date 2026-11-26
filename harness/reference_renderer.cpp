@@ -1121,7 +1121,13 @@ void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const u
             o.attr[kD1] = vp.out[4];
             o.attr[kB0] = vp.out[7];
             o.attr[kB1] = vp.out[8];
-            o.attr[kFog] = Splat(FogAmount(s, vp.out[5][0]));
+            // table fog uses the view depth (clip w); vertex fog (table mode none) takes the oFog blend factor
+            {
+                float fog = 1;
+                if (s.rs[kRsFogEnable])
+                    fog = s.rs[kRsFogTableMode] ? Sat(FogAmount(s, std::fabs(vp.out[0][3]))) : Sat(vp.out[5][0]);
+                o.attr[kFog] = Splat(fog);
+            }
             for (int t = 0; t < 4; t++) o.attr[kT0 + t] = vp.out[9 + t];
         } else {
             const Vec& q = vp.in[0];

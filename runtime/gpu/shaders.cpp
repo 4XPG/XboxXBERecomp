@@ -93,7 +93,7 @@ float4 ilu_lit(float4 s) {
     return float4(1, diffuse, diffuse > 0 ? spec : 0, 1);
 }
 float fogfactor(float d) {
-    if (fogp.w == 3) return (fogp.y - d) / (fogp.y - fogp.x);
+    if (fogp.w == 3 || fogp.w == 4) return (fogp.y - d) / (fogp.y - fogp.x);
     if (fogp.w == 1) return exp(-d * fogp.z);
     if (fogp.w == 2) return exp(-(d * fogp.z) * (d * fogp.z));
     return 1;
@@ -248,7 +248,8 @@ const char* kVsEpilogue = R"(
     o.tc1 = oT1;
     o.tc2 = oT2;
     o.tc3 = oT3;
-    o.fogamt = fogfactor(oFog.x);
+    // table fog uses the view depth (clip w for a standard projection); vertex fog (fogp.w 4) takes oFog
+    o.fogamt = fogfactor(fogp.w == 4 ? oFog.x : abs(p.w));
     return o;
 }
 )";

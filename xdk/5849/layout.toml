@@ -40,6 +40,9 @@ Stream_Size           = 12      # D3DDevice_SetStreamSource 0x49E9FA indexes the
 Stream_Stride         = 0x0     # D3DDevice_SetStreamSource 0x49EA42 stores Stride
 Stream_Buffer         = 0x8     # D3DDevice_SetStreamSource 0x49EA48 stores the vertex buffer
 PixelShader_Definition = 0x8  # D3DDevice_CreatePixelShader 0x4A5C84 stores the definition pointer, D3DDevice_SetPixelShader 0x4A5D50 reads it; Black 0x26BD88
+# D3D8 render state numbering, as 4831/5659: deferred at 92, complex at 136 (the split D3DDevice_SetRenderStateNotInline uses)
+D3DRS_DeferredFirst   = 0x5C
+D3DRS_ComplexFirst    = 0x88
 # DSOUND
 CDirectSoundStream_Vtable  = 0x0  # CDirectSoundStream constructor 0x4D0050 stores the first vtable
 CDirectSoundStream_Vtable2 = 0x4  # CDirectSoundStream constructor 0x4D0049 stores the second vtable

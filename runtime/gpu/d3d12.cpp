@@ -2212,15 +2212,18 @@ constexpr float kAlphaTestAlways = float(D3D12_COMPARISON_FUNC_ALWAYS - 1);
 // D3DRS_FOGTABLEMODE values
 constexpr uint32_t kFogTableNone = 0;
 constexpr float kFogTableLinear = 3.0f;
+// internal: the vertex fog path, where oFog is the blend factor instead of the table's view depth
+constexpr float kFogTableVertex = 4.0f;
 
-// table mode none under a vertex program: oFog is the blend factor, passed on as linear fog from 1 to 0
+// Table fog is applied to the view depth. A vertex program under table mode none uses vertex fog: its oFog output
+// is the blend factor, so it is passed on as linear fog from 1 to 0 and the shader reads oFog instead of depth.
 void FillFogConstants(const State& s, bool vertex_program, DrawConstants& c) {
     if (!s.rs[kRsFogEnable]) return;
     if (vertex_program && s.rs[kRsFogTableMode] == kFogTableNone) {
         c.fog[0] = 1.0f;
         c.fog[1] = 0.0f;
         c.fog[2] = 0.0f;
-        c.fog[3] = kFogTableLinear;
+        c.fog[3] = kFogTableVertex;
         return;
     }
     c.fog[0] = Bits(s.rs[kRsFogStart]);

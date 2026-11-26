@@ -40,6 +40,15 @@ Stream_Size               = 12     # D3DDevice_SetStreamSource 0x14428A indexes 
 Stream_Stride             = 0x0    # D3DDevice_SetStreamSource 0x1442C0 compares and 0x1442D2 stores Stride at [table]
 Stream_Buffer             = 0x8    # D3DDevice_SetStreamSource 0x1442D8 stores the vertex buffer at [table + 8]
 PixelShader_Definition    = 0x8    # D3DDevice_SetPixelShader 0x14491B reads the definition pointer
+# D3D8 render state numbering. The per-translation-unit inline D3DDevice_SetRenderState copies (0x29E4E,
+# 0x5B400, ...) and D3DDevice_SetRenderStateNotInline 0x142280 split the states at 0x52 and 0x75: 0x52..0x74
+# are the deferred run kept in D3D__RenderState (0x150410), 0x75 and up dispatch through the setter table
+# 0x14C544. The runtime's gpu::kRs* indices are the 4831/5659/5849 numbering (deferred at 0x5C, complex at
+# 0x88), so a 4242 title's states map through these values. Proof: state 82 is D3DRS_FOGENABLE; while a scene
+# is fogged the guest table holds 82=1, 83=3 (linear), 84=-26.875 and 85=3400.0 (start/end).
+D3DRS_DeferredFirst       = 0x52   # first deferred state, D3DRS_FOGENABLE
+D3DRS_ComplexFirst        = 0x75   # first dispatched state, D3DRS_PSTEXTUREMODES
+D3DRS_ComplexGap          = 158    # the runtime's D3DRS_SAMPLEALPHA slot, which 4242's setter table lacks
 # DSOUND. 4242 has no DirectSoundCreateStream entry point in the image, so its CDirectSoundStream vtable
 # layout is not known and stays unset.
 EffectsImage_Skip0        = 0x804 # 0x171DD7 (reached from CDirectSound_DownloadEffectsImage 0x16F56A) adds this dword count

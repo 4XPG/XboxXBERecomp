@@ -40,6 +40,10 @@ Stream_Size               = 12     # D3DDevice_SetStreamSource 0x1027BA indexes 
 Stream_Stride             = 0x0    # D3DDevice_SetStreamSource 0x102802 stores Stride
 Stream_Buffer             = 0x8    # D3DDevice_SetStreamSource 0x102808 stores the vertex buffer
 PixelShader_Definition    = 0x8    # D3DDevice_SetPixelShader 0x10A0B0 reads the definition pointer; Driving.xbe D3DDevice_CreatePixelShader 0x16AF11 stores it
+# D3D8 render state numbering: the XDK's own D3DRS table has 92 deferred states and 136 complex ones (the same
+# split D3DDevice_SetRenderStateNotInline uses), which the runtime's gpu::kRs* indices already follow.
+D3DRS_DeferredFirst       = 0x5C
+D3DRS_ComplexFirst        = 0x88
 # DSOUND
 CDirectSoundStream_Vtable  = 0x0   # CDirectSoundStream constructor 0x11427E stores the first vtable
 CDirectSoundStream_Vtable2 = 0x4   # CDirectSoundStream constructor 0x114277 stores the second vtable

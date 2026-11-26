@@ -103,6 +103,16 @@ bool InCode(uint32_t va);  // cpu/dispatch.cpp
 #define SYM_D3DDevice_DrawIndexedVerticesUP FFFFFE0C
 #define HAS_D3DDevice_DrawIndexedVerticesUP 0
 #endif
+// a config written before the XDK layouts carried the D3DRS numbering: the 4831/5659/5849 one the renderer uses
+#ifndef XDK_D3DRS_DeferredFirst
+#define XDK_D3DRS_DeferredFirst 92
+#endif
+#ifndef XDK_D3DRS_ComplexFirst
+#define XDK_D3DRS_ComplexFirst 136
+#endif
+#ifndef XDK_D3DRS_ComplexGap
+#define XDK_D3DRS_ComplexGap 0
+#endif
 
 namespace d3d {
 
@@ -120,6 +130,31 @@ constexpr hle::Va kRenderState = SYM(D3D_RenderState);            // the library
 constexpr uint32_t kRenderStateCount = (SYM(D3D_Streams) - SYM(D3D_RenderState)) / 4 + 2;
 constexpr hle::Va kStreams = SYM(D3D_Streams) + 8;  // [16] stride, offset, buffer, the XDK's own base
 constexpr hle::Va kSimpleEncode = SYM(D3D_SimpleRenderStateEncode);
+
+// The title's D3D8 render state numbering. Deferred states are one contiguous run of the library's readback table
+// between the simple states and the dispatched setters. gpu::kRs* is the 4831/5659/5849 numbering; older XDKs put
+// that run lower and lack a few states later ones have, so reads and writes of the guest table map through these.
+constexpr uint32_t kGuestDeferredFirst = XDK_D3DRS_DeferredFirst;
+constexpr uint32_t kGuestComplexFirst = XDK_D3DRS_ComplexFirst;
+constexpr uint32_t kGuestComplexGap = XDK_D3DRS_ComplexGap;  // a runtime state this XDK has no setter for
+constexpr uint32_t kDeferredCount = kGuestComplexFirst - kGuestDeferredFirst;
+static_assert(kDeferredCount <= gpu::kRsComplexFirst - gpu::kRsDeferredFirst);
+constexpr uint32_t kNoState = 0xFFFFFFFFu;
+
+// the guest table index of a renderer state, kNoState when this XDK is older than the state
+uint32_t GuestState(uint32_t rs) {
+    if (rs >= gpu::kRsComplexFirst) {
+        if (kGuestComplexGap && rs == kGuestComplexGap) return kNoState;
+        uint32_t guest = kGuestComplexFirst + (rs - gpu::kRsComplexFirst);
+        if (kGuestComplexGap && rs > kGuestComplexGap) guest--;  // the states from the gap up sit one lower
+        return guest;
+    }
+    if (rs >= gpu::kRsDeferredFirst) {
+        uint32_t i = rs - gpu::kRsDeferredFirst;
+        return i < kDeferredCount ? kGuestDeferredFirst + i : kNoState;
+    }
+    return rs;
+}
 
 // CDevice fields mirrored so the recompiled getters and resource code see what the XDK would
 constexpr uint32_t kDevPush = XDK_CDevice_Push, kDevThreshold = XDK_CDevice_PushThreshold,
@@ -262,19 +297,13 @@ void RestoreLightBank() {
 
 void SyncDeferred() {
     // deferred states live in the title's memory, the inline SetRenderState and SetTextureStageState write them
-    for (uint32_t i = gpu::kRsDeferredFirst; i < gpu::kRsComplexFirst; i++) g_state.rs[i] = R32(kRenderState + i * 4);
-    // TEMP fog diagnosis: what the guest deferred table actually holds
-    {
-        static std::atomic<int> logged{0};
-        int n = logged.fetch_add(1);
-        if (n % 500 == 0 && n < 5000)
-            LOGE("m1: fog rs enable %u mode %u start %08X end %08X density %08X color %08X",
-                 g_state.rs[gpu::kRsFogEnable], g_state.rs[gpu::kRsFogTableMode],
-                 g_state.rs[gpu::kRsFogStart], g_state.rs[gpu::kRsFogEnd],
-                 g_state.rs[gpu::kRsFogDensity], g_state.rs[gpu::kRsFogColor]);
-    }
+    for (uint32_t i = 0; i < kDeferredCount; i++)
+        g_state.rs[gpu::kRsDeferredFirst + i] = R32(kRenderState + (kGuestDeferredFirst + i) * 4);
     for (int s = 0; s < 4; s++)
-        for (uint32_t i = 0; i < gpu::kTssBumpEnvMat00; i++) g_state.tss[s][i] = R32(kTextureState + (s * kStageStates + i) * 4);
+        for (uint32_t i = 0; i < gpu::kTssCount; i++) g_state.tss[s][i] = R32(kTextureState + (s * kStageStates + i) * 4);
+    // the XDK's inline SetTexture writes the device table directly, so the table is what the draw reads
+    if (XDK_CDevice_Textures != xdk::kUnknown)
+        for (uint32_t s = 0; s < 4; s++) g_state.textures[s] = Dev(kDevTextures + s * 4);
     if ((g_state.vs_handle & 1) && g_state.vs && !g_state.vs->program.empty()) {
         RestoreLightBank();
     }
@@ -310,7 +339,8 @@ void UpdateViewportConstants() {
 
 void SetComplex(uint32_t rs, uint32_t v) {
     g_state.rs[rs] = v;
-    if (rs < kRenderStateCount) W32(kRenderState + rs * 4, v);
+    uint32_t guest = GuestState(rs);
+    if (guest < kRenderStateCount) W32(kRenderState + guest * 4, v);
 }
 
 // The library's default render and texture stage states; its pushes land in the scratch buffer
@@ -800,12 +830,16 @@ HLE_FASTCALL(D3DDevice_SetRenderState_Simple, 0) {
 
 HLE_STDCALL(D3DDevice_SetRenderStateNotInline, 2) {
     uint32_t rs = a[0], v = a[1];
-    if (rs < gpu::kRsDeferredFirst) {
+    if (rs < kGuestDeferredFirst) {
         uint32_t method = R32(kSimpleEncode + rs * 4) & 0x1FFC;
         SetSimple(method, v);
         W32(kRenderState + rs * 4, v);  // titles read their states back from the library's table
-    } else if (rs < gpu::kRsMax) {
-        SetComplex(rs, v);
+    } else if (rs < kGuestComplexFirst) {
+        SetComplex(gpu::kRsDeferredFirst + (rs - kGuestDeferredFirst), v);
+    } else {
+        uint32_t canon = gpu::kRsComplexFirst + (rs - kGuestComplexFirst);
+        if (kGuestComplexGap && canon >= kGuestComplexGap) canon++;  // the setter this XDK lacks
+        if (canon < gpu::kRsMax) SetComplex(canon, v);
     }
     return 0;
 }
