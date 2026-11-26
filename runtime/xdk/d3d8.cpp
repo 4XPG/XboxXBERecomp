@@ -141,6 +141,56 @@ constexpr uint32_t kDeferredCount = kGuestComplexFirst - kGuestDeferredFirst;
 static_assert(kDeferredCount <= gpu::kRsComplexFirst - gpu::kRsDeferredFirst);
 constexpr uint32_t kNoState = 0xFFFFFFFFu;
 
+// 4242's deferred block has both fog modes and no wrap states, so its order differs from the canonical list:
+// 82 enable, 83 fog vertex mode, 84/85 start/end, 86 density, 87 range fog, 88 table mode, then lighting,
+// specular enable, local viewer, colour vertex, the four material sources, ambient and point size.
+bool LegacyDeferred() { return kGuestDeferredFirst == 0x52; }
+
+uint32_t GuestDeferred(uint32_t rs) {
+    if (!LegacyDeferred()) {
+        uint32_t i = rs - gpu::kRsDeferredFirst;
+        return i < kDeferredCount ? kGuestDeferredFirst + i : kNoState;
+    }
+    switch (rs) {
+        case gpu::kRsFogEnable: return 82;
+        case gpu::kRsFogVertexMode: return 83;
+        case gpu::kRsFogStart: return 84;
+        case gpu::kRsFogEnd: return 85;
+        case gpu::kRsFogDensity: return 86;
+        case gpu::kRsRangeFogEnable: return 87;
+        case gpu::kRsFogTableMode: return 88;
+        case gpu::kRsLighting: return 89;
+        case gpu::kRsSpecularEnable: return 90;
+        case gpu::kRsLocalViewer: return 91;
+        case gpu::kRsColorVertex: return 92;
+        case gpu::kRsSpecularMaterialSource: return 93;
+        case gpu::kRsDiffuseMaterialSource: return 94;
+        case gpu::kRsAmbientMaterialSource: return 95;
+        case gpu::kRsEmissiveMaterialSource: return 96;
+        case gpu::kRsAmbient: return 97;
+        case gpu::kRsPointSize: return 98;
+        case gpu::kRsPointSizeMin: return 99;
+        case gpu::kRsPointSpriteEnable: return 100;
+        case gpu::kRsPointScaleEnable: return 101;
+        case gpu::kRsPointScaleA: return 102;
+        case gpu::kRsPointScaleB: return 103;
+        case gpu::kRsPointScaleC: return 104;
+        case gpu::kRsPointSizeMax: return 105;
+        case gpu::kRsPresentationInterval: return 106;
+        default: return kNoState;
+    }
+}
+
+uint32_t CanonicalDeferred(uint32_t guest) {
+    if (!LegacyDeferred()) {
+        uint32_t i = guest - kGuestDeferredFirst;
+        return i < kDeferredCount ? gpu::kRsDeferredFirst + i : kNoState;
+    }
+    for (uint32_t rs = gpu::kRsDeferredFirst; rs < gpu::kRsComplexFirst; rs++)
+        if (GuestDeferred(rs) == guest) return rs;
+    return kNoState;
+}
+
 // the guest table index of a renderer state, kNoState when this XDK is older than the state
 uint32_t GuestState(uint32_t rs) {
     if (rs >= gpu::kRsComplexFirst) {
@@ -149,10 +199,7 @@ uint32_t GuestState(uint32_t rs) {
         if (kGuestComplexGap && rs > kGuestComplexGap) guest--;  // the states from the gap up sit one lower
         return guest;
     }
-    if (rs >= gpu::kRsDeferredFirst) {
-        uint32_t i = rs - gpu::kRsDeferredFirst;
-        return i < kDeferredCount ? kGuestDeferredFirst + i : kNoState;
-    }
+    if (rs >= gpu::kRsDeferredFirst) return GuestDeferred(rs);
     return rs;
 }
 
@@ -297,8 +344,10 @@ void RestoreLightBank() {
 
 void SyncDeferred() {
     // deferred states live in the title's memory, the inline SetRenderState and SetTextureStageState write them
-    for (uint32_t i = 0; i < kDeferredCount; i++)
-        g_state.rs[gpu::kRsDeferredFirst + i] = R32(kRenderState + (kGuestDeferredFirst + i) * 4);
+    for (uint32_t i = 0; i < kDeferredCount; i++) {
+        uint32_t canon = CanonicalDeferred(kGuestDeferredFirst + i);
+        if (canon != kNoState) g_state.rs[canon] = R32(kRenderState + (kGuestDeferredFirst + i) * 4);
+    }
     for (int s = 0; s < 4; s++)
         for (uint32_t i = 0; i < gpu::kTssCount; i++) g_state.tss[s][i] = R32(kTextureState + (s * kStageStates + i) * 4);
     // the XDK's inline SetTexture writes the device table directly, so the table is what the draw reads
@@ -835,7 +884,8 @@ HLE_STDCALL(D3DDevice_SetRenderStateNotInline, 2) {
         SetSimple(method, v);
         W32(kRenderState + rs * 4, v);  // titles read their states back from the library's table
     } else if (rs < kGuestComplexFirst) {
-        SetComplex(gpu::kRsDeferredFirst + (rs - kGuestDeferredFirst), v);
+        uint32_t canon = CanonicalDeferred(rs);
+        if (canon != kNoState) SetComplex(canon, v);
     } else {
         uint32_t canon = gpu::kRsComplexFirst + (rs - kGuestComplexFirst);
         if (kGuestComplexGap && canon >= kGuestComplexGap) canon++;  // the setter this XDK lacks

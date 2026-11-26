@@ -17,7 +17,7 @@ enum : uint32_t {
     kRsFogEnd = 95,
     kRsFogDensity = 96,
     kRsRangeFogEnable = 97,
-    kRsWrap0 = 98,
+    kRsFogVertexMode = 98,  // D3D8's second fog mode: linear vertex fog from the shader's oFog
     kRsLighting = 102,
     kRsSpecularEnable = 103,
     kRsLocalViewer = 104,
