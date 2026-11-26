@@ -2219,21 +2219,11 @@ constexpr float kFogTableVertex = 4.0f;
 // is the blend factor, so it is passed on as linear fog from 1 to 0 and the shader reads oFog instead of depth.
 void FillFogConstants(const State& s, bool vertex_program, DrawConstants& c) {
     if (!s.rs[kRsFogEnable]) return;
-    uint32_t table = s.rs[kRsFogTableMode], vertex = s.rs[kRsFogVertexMode];
-    // a vertex shader supplies its own fog factor through oFog; table (pixel) fog is the fixed-function path
-    if (vertex_program) {
-        if (vertex != kFogTableNone) {
-            c.fog[0] = 1.0f;
-            c.fog[1] = 0.0f;
-            c.fog[2] = 0.0f;
-            c.fog[3] = kFogTableVertex;
-        } else {
-            c.fog[3] = 0.0f;
-        }
-        return;
-    }
+    // This title uses pixel (table) fog. Its vertex programs also write oFog, but that factor saturates at a
+    // few dozen units and is not the authored range, so the table states are the ones to apply.
+    uint32_t table = s.rs[kRsFogTableMode];
     if (table == kFogTableNone) {
-        c.fog[3] = 0.0f;
+        c.fog[3] = 0.0f;  // the shader's fogfactor returns 1 (no fog)
         return;
     }
     c.fog[0] = Bits(s.rs[kRsFogStart]);
