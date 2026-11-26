@@ -2215,8 +2215,8 @@ constexpr float kFogTableLinear = 3.0f;
 // internal: the vertex fog path, where oFog is the blend factor instead of the table's view depth
 constexpr float kFogTableVertex = 4.0f;
 
-// Table fog is applied to the view depth. A vertex program under table mode none uses vertex fog: its oFog output
-// is the blend factor, so it is passed on as linear fog from 1 to 0 and the shader reads oFog instead of depth.
+// Table fog is applied to the view depth. This title's vertex programs write oFog, but that factor saturates within
+// a few dozen units and is not the authored range, so vertex fog is not used: the table states are the ones to apply.
 void FillFogConstants(const State& s, bool vertex_program, DrawConstants& c) {
     if (!s.rs[kRsFogEnable]) return;
     // This title uses pixel (table) fog. Its vertex programs also write oFog, but that factor saturates at a

@@ -44,8 +44,12 @@ PixelShader_Definition    = 0x8    # D3DDevice_SetPixelShader 0x14491B reads the
 # 0x5B400, ...) and D3DDevice_SetRenderStateNotInline 0x142280 split the states at 0x52 and 0x75: 0x52..0x74
 # are the deferred run kept in D3D__RenderState (0x150410), 0x75 and up dispatch through the setter table
 # 0x14C544. The runtime's gpu::kRs* indices are the 4831/5659/5849 numbering (deferred at 0x5C, complex at
-# 0x88), so a 4242 title's states map through these values. Proof: state 82 is D3DRS_FOGENABLE; while a scene
-# is fogged the guest table holds 82=1, 83=3 (linear), 84=-26.875 and 85=3400.0 (start/end).
+# 0x88), so a 4242 title's states map through these values. The deferred order is not the canonical one:
+# 82 FOGENABLE, 83 FOGTABLEMODE, 84/85 FOGSTART/END, 86 FOGDENSITY, 87 RANGEFOGENABLE, 88 FOGVERTEXMODE,
+# 92 COLORVERTEX, 93 LIGHTING, 94 SPECULARENABLE, 95 LOCALVIEWER, 100..103 the four material sources in
+# canonical order, 105 AMBIENT, 106..113 POINTSIZE..POINTSIZEMAX and 116 PRESENTATIONINTERVAL. Proof: the
+# fog builder sub_001495E0 reads 82/83/84/85/86/87, the lighting builder sub_00149F60 reads 93 and 94, the
+# material-source packer sub_00149070 reads 100..103, and the point-size builder sub_00149110 reads 106..113.
 D3DRS_DeferredFirst       = 0x52   # first deferred state, D3DRS_FOGENABLE
 D3DRS_ComplexFirst        = 0x75   # first dispatched state, D3DRS_PSTEXTUREMODES
 D3DRS_ComplexGap          = 158    # the runtime's D3DRS_SAMPLEALPHA slot, which 4242's setter table lacks

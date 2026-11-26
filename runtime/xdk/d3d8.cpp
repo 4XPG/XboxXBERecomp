@@ -153,30 +153,30 @@ uint32_t GuestDeferred(uint32_t rs) {
     }
     switch (rs) {
         case gpu::kRsFogEnable: return 82;
-        case gpu::kRsFogVertexMode: return 83;
+        case gpu::kRsFogTableMode: return 83;
         case gpu::kRsFogStart: return 84;
         case gpu::kRsFogEnd: return 85;
         case gpu::kRsFogDensity: return 86;
         case gpu::kRsRangeFogEnable: return 87;
-        case gpu::kRsFogTableMode: return 88;
-        case gpu::kRsLighting: return 89;
-        case gpu::kRsSpecularEnable: return 90;
-        case gpu::kRsLocalViewer: return 91;
+        case gpu::kRsFogVertexMode: return 88;
         case gpu::kRsColorVertex: return 92;
-        case gpu::kRsSpecularMaterialSource: return 93;
-        case gpu::kRsDiffuseMaterialSource: return 94;
-        case gpu::kRsAmbientMaterialSource: return 95;
-        case gpu::kRsEmissiveMaterialSource: return 96;
-        case gpu::kRsAmbient: return 97;
-        case gpu::kRsPointSize: return 98;
-        case gpu::kRsPointSizeMin: return 99;
-        case gpu::kRsPointSpriteEnable: return 100;
-        case gpu::kRsPointScaleEnable: return 101;
-        case gpu::kRsPointScaleA: return 102;
-        case gpu::kRsPointScaleB: return 103;
-        case gpu::kRsPointScaleC: return 104;
-        case gpu::kRsPointSizeMax: return 105;
-        case gpu::kRsPresentationInterval: return 106;
+        case gpu::kRsLighting: return 93;
+        case gpu::kRsSpecularEnable: return 94;
+        case gpu::kRsLocalViewer: return 95;
+        case gpu::kRsSpecularMaterialSource: return 100;
+        case gpu::kRsDiffuseMaterialSource: return 101;
+        case gpu::kRsAmbientMaterialSource: return 102;
+        case gpu::kRsEmissiveMaterialSource: return 103;
+        case gpu::kRsAmbient: return 105;
+        case gpu::kRsPointSize: return 106;
+        case gpu::kRsPointSizeMin: return 107;
+        case gpu::kRsPointSpriteEnable: return 108;
+        case gpu::kRsPointScaleEnable: return 109;
+        case gpu::kRsPointScaleA: return 110;
+        case gpu::kRsPointScaleB: return 111;
+        case gpu::kRsPointScaleC: return 112;
+        case gpu::kRsPointSizeMax: return 113;
+        case gpu::kRsPresentationInterval: return 116;
         default: return kNoState;
     }
 }
