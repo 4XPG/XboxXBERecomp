@@ -32,6 +32,7 @@ struct VOut {
     float4 tc2 : TEXCOORD2;
     float4 tc3 : TEXCOORD3;
     float fogamt : TEXCOORD4;
+    float depth : TEXCOORD6;
 };
 cbuffer VC : register(b0) { float4 c[192]; };
 cbuffer DC : register(b1) {
@@ -248,8 +249,9 @@ const char* kVsEpilogue = R"(
     o.tc1 = oT1;
     o.tc2 = oT2;
     o.tc3 = oT3;
-    // table fog uses the view depth (clip w for a standard projection); vertex fog (fogp.w 4) takes oFog
+    // table fog is evaluated per pixel from the interpolated view depth; vertex fog (fogp.w 4) takes oFog
     o.fogamt = fogfactor(fogp.w == 4 ? oFog.x : abs(p.w));
+    o.depth = abs(p.w);
     return o;
 }
 )";
@@ -924,9 +926,10 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
     o.tc1 = oT1;
     o.tc2 = oT2;
     o.tc3 = oT3;
-    // fog is the distance along the view direction; clip z is nonlinear in a standard projection and put the
-    // fixed-function terrain's haze far too near
+    // fog is the distance along the view direction, evaluated per pixel from the interpolated depth; clip z is
+    // nonlinear in a standard projection and put the fixed-function terrain's haze far too near
     o.fogamt = fogfactor(abs(vp.z));
+    o.depth = abs(vp.z);
     return o;
 }
 )";
@@ -945,7 +948,9 @@ std::string PixelHlsl(const PixelKey& k) {
     s += "    float4 tc0 = i.tc0, tc1 = i.tc1, tc2 = i.tc2, tc3 = i.tc3;\n";
     s += k.two_sided ? "    float4 v0 = front ? i.d0 : i.b0, v1 = front ? i.d1 : i.b1;\n" : "    float4 v0 = i.d0, v1 = i.d1;\n";
     s += "    if (misc.w == 0) v1 = float4(0, 0, 0, 1);\n";
-    s += "    float4 fogin = float4(fogcolor.rgb, saturate(i.fogamt));\n";
+    s += "    float fogamt = fogp.w == 4 ? i.fogamt : fogp.w == 3 ? (fogp.y - i.depth) / (fogp.y - fogp.x) : "
+         "fogp.w == 1 ? exp(-i.depth * fogp.z) : fogp.w == 2 ? exp(-(i.depth * fogp.z) * (i.depth * fogp.z)) : 1;\n";
+    s += "    float4 fogin = float4(fogcolor.rgb, saturate(fogamt));\n";
     std::string body;
     if (k.programmable) {
         for (int i = 0; i < 4; i++) {
@@ -1011,10 +1016,8 @@ std::string PixelHlsl(const PixelKey& k) {
             std::string a = f[4] <= 1 ? std::string("cur.a") : FfOp(f[4], FfArg(f[5], i, true), FfArg(f[6], i, true), FfArg(f[7], i, true), i, true);
             body += F("{ float3 c3 = saturate(%s); float c1 = saturate(%s); %s = float4(c3, c1); }\n", rgb.c_str(), a.c_str(), dst);
         }
-        // The title's stage cascade does not select D3DTA_SPECULAR, so its specular arrives through the console's
-        // final add. The vertex specular is a constant on some simple passes and a highlight on the aircraft, and the
-        // full add washed the aircraft out and painted the terrain, so it is added at quarter strength.
-        body += "cur.rgb = saturate(cur.rgb + v1.rgb * 0.25);\n";
+        // The title's stage cascade never selects D3DTA_SPECULAR, so its specular output is not added here: on the
+        // flat terrain passes it is a constant blend factor, not a highlight, and adding it painted the terrain.
         body += "float4 outc = float4(lerp(fogin.rgb, cur.rgb, fogin.a), cur.a);\n";
     }
     if (k.alphatest) body += "alphatest(outc.a);\n";
