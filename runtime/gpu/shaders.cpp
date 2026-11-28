@@ -804,8 +804,12 @@ std::string VertexProgramHlsl(const std::vector<uint32_t>& prog, uint16_t regs, 
         // black, while the emulator shows the sky/ambient level. Use c122 (the sky colour) for that case, and
         // only for the terrain program so HUD, menus and the aircraft keep their own vertex colours.
         size_t p = epi.rfind("return o;");
-        if (p != std::string::npos)
+        if (p != std::string::npos) {
             epi.insert(p, "    if (c[126].y < -0.5) o.d0 = float4(c[122].rgb, 1);\n");
+            // the terrain program writes its distance fog into oFog as a negative blend; turn it into the
+            // clear factor the pixel fog lerp expects
+            epi.insert(p, "    o.fogamt = saturate(1.0 + oFog.x);\n");
+        }
     }
     s += epi;
     return s;

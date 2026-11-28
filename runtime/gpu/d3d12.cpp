@@ -2219,10 +2219,14 @@ constexpr float kFogTableVertex = 4.0f;
 // Table fog is applied to the view depth. This title's vertex programs write oFog, but that factor saturates within
 // a few dozen units and is not the authored range, so vertex fog is not used: the table states are the ones to apply.
 void FillFogConstants(const State& s, bool vertex_program, DrawConstants& c) {
-    if (!s.rs[kRsFogEnable]) return;
-    // This title uses pixel (table) fog. Its vertex programs also write oFog, but that factor saturates at a
-    // few dozen units and is not the authored range, so the table states are the ones to apply.
-    uint32_t table = s.rs[kRsFogTableMode];
+    // The terrain programs compute their own distance fog into oFog; the 4242 state leaves FOGENABLE clear on
+    // that pass, but the authored fog colour is present. Use the program's factor as vertex fog for the terrain
+    // only, so the cloud/HUD passes keep their state-driven fog.
+    const bool terrain = s.vs_handle == 0xB0104D41 || s.vs_handle == 0xB0104A81;
+    if (!s.rs[kRsFogEnable] && !terrain) return;
+    // This title uses pixel (table) fog for the state-driven passes. Its vertex programs also write oFog, but
+    // that factor saturates within a few dozen units and is not the authored range, so table fog is used there.
+    uint32_t table = terrain ? kFogTableVertex : s.rs[kRsFogTableMode];
     if (table == kFogTableNone) {
         c.fog[3] = 0.0f;  // the shader's fogfactor returns 1 (no fog)
         return;
@@ -2230,7 +2234,7 @@ void FillFogConstants(const State& s, bool vertex_program, DrawConstants& c) {
     c.fog[0] = Bits(s.rs[kRsFogStart]);
     c.fog[1] = Bits(s.rs[kRsFogEnd]);
     c.fog[2] = Bits(s.rs[kRsFogDensity]);
-    c.fog[3] = float(s.rs[kRsFogTableMode]);
+    c.fog[3] = float(table);
 }
 
 void FillSurfaceConstants(const State& s, GuestExtent size, DrawConstants& c) {
