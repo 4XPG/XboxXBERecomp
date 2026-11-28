@@ -325,9 +325,10 @@ std::array<std::array<float, 4>, kLightBankCount> g_scene_bank{};  // the title'
 bool g_light_bank_valid = false;
 bool g_scene_bank_valid = false;
 // The title's per-draw blocks clear the light colour slots its programs do not use, so it expects the scene
-// prepass value to still be there. Its terrain pass (B0104A81) shades from that scene value, while the aircraft
-// was authored against the console's default bank (captured at device creation), which keeps its specular a
-// soft sheen instead of the white wash the brighter overlay-pass values gave it.
+// prepass value to still be there. The world programs (terrain B0104A81/B0104D41 and the other scene passes)
+// shade from that value, while the aircraft program (B0104CC1) was authored against the console's default bank
+// captured at device creation, which keeps its specular a soft sheen instead of the white wash the brighter
+// overlay-pass values gave it.
 void NoteLightBank(uint32_t first, uint32_t count) {
     if (first > 127 || 127 >= first + count) return;
     const auto& sun = g_state.vsc[127];
@@ -338,7 +339,7 @@ void NoteLightBank(uint32_t first, uint32_t count) {
 }
 // a program draw about to run: the zero bank slots get the prepass values back, the title's own kept
 void RestoreLightBank() {
-    const bool scene = g_scene_bank_valid && g_state.vs_handle == 0xB0104A81;
+    const bool scene = g_scene_bank_valid && g_state.vs_handle != 0xB0104CC1;
     const auto& bank = scene ? g_scene_bank : g_light_bank;
     if (!scene && !g_light_bank_valid) return;
     for (uint32_t i = 0; i < kLightBankCount; i++) {
