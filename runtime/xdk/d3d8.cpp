@@ -330,9 +330,18 @@ bool g_scene_bank_valid = false;
 // captured at device creation, which keeps its specular a soft sheen instead of the white wash the brighter
 // overlay-pass values gave it.
 void NoteLightBank(uint32_t first, uint32_t count) {
-    if (first > 127 || 127 >= first + count) return;
+    // A scene prepass may write the diffuse colour without the specular slot, so either colour register marks
+    // it. A per-draw block writes both as zero and must not replace the prepass; the terrain block carries a
+    // direction in c126 (negative) and is filtered by the positive-colour check below.
+    bool touches = (first <= 126 && 126 < first + count) || (first <= 127 && 127 < first + count);
+    if (!touches) return;
     const auto& sun = g_state.vsc[127];
-    if (sun[0] <= 1.0f && sun[1] <= 1.0f && sun[2] <= 1.0f) return;
+    const auto& diff = g_state.vsc[126];
+    bool cleared = sun[0] <= 0.0f && sun[1] <= 0.0f && sun[2] <= 0.0f && diff[0] <= 0.0f && diff[1] <= 0.0f &&
+                   diff[2] <= 0.0f;
+    if (cleared) return;
+    const auto& amb = g_state.vsc[123];
+    if (amb[0] < 0 || amb[1] < 0 || amb[2] < 0 || diff[0] <= 0 || diff[1] <= 0 || diff[2] <= 0) return;
     for (uint32_t i = 0; i < kLightBankCount; i++)
         std::memcpy(g_scene_bank[i].data(), g_state.vsc[kLightBank[i]].data(), sizeof(g_scene_bank[i]));
     g_scene_bank_valid = true;
