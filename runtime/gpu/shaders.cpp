@@ -806,9 +806,8 @@ std::string VertexProgramHlsl(const std::vector<uint32_t>& prog, uint16_t regs, 
         size_t p = epi.rfind("return o;");
         if (p != std::string::npos) {
             epi.insert(p, "    if (c[126].y < -0.5) o.d0 = float4(c[122].rgb, 1);\n");
-            // the terrain program writes its distance fog into oFog as a negative blend; turn it into the
-            // clear factor the pixel fog lerp expects
-            epi.insert(p, "    o.fogamt = saturate(1.0 + oFog.x);\n");
+            // the terrain program writes the D3D fog factor into oFog: 1 clear, 0 fully fogged
+            epi.insert(p, "    o.fogamt = saturate(oFog.x);\n");
         }
     }
     s += epi;

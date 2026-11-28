@@ -2089,8 +2089,7 @@ std::string SpriteSizeHlsl(std::string s) {
 
 std::string VertexHlsl(const State& s, const Assembled& a, const DrawShaders& sh) {
     if (sh.prog) {
-        std::string src = VertexProgramHlsl(s.vs->program, a.regs, a.decode,
-                                           s.vs_handle == 0xB0104D41 || s.vs_handle == 0xB0104A81);
+        std::string src = VertexProgramHlsl(s.vs->program, a.regs, a.decode, s.vs_handle == 0xB0104D41);
         return sh.sprite ? SpriteSizeHlsl(std::move(src)) : src;
     }
     return FixedVertexHlsl(a.regs, a.pretransformed, a.decode, sh.fk);
@@ -2216,16 +2215,15 @@ constexpr float kFogTableLinear = 3.0f;
 // internal: the vertex fog path, where oFog is the blend factor instead of the table's view depth
 constexpr float kFogTableVertex = 4.0f;
 
-// Table fog is applied to the view depth. This title's vertex programs write oFog, but that factor saturates within
-// a few dozen units and is not the authored range, so vertex fog is not used: the table states are the ones to apply.
+// Table fog is applied to the view depth. The ground program (B0104D41) instead writes the D3D fog factor into
+// oFog, which the 4242 state's vertex-fog path consumes; the other passes use the table states.
 void FillFogConstants(const State& s, bool vertex_program, DrawConstants& c) {
-    // The terrain programs compute their own distance fog into oFog; the 4242 state leaves FOGENABLE clear on
+    // The terrain program computes its own distance fog into oFog; the 4242 state leaves the fog table at none on
     // that pass, but the authored fog colour is present. Use the program's factor as vertex fog for the terrain
     // only, so the cloud/HUD passes keep their state-driven fog.
-    const bool terrain = s.vs_handle == 0xB0104D41 || s.vs_handle == 0xB0104A81;
+    const bool terrain = s.vs_handle == 0xB0104D41;
     if (!s.rs[kRsFogEnable] && !terrain) return;
-    // This title uses pixel (table) fog for the state-driven passes. Its vertex programs also write oFog, but
-    // that factor saturates within a few dozen units and is not the authored range, so table fog is used there.
+    // The state-driven passes use pixel (table) fog; the ground program supplies its own factor.
     uint32_t table = terrain ? kFogTableVertex : s.rs[kRsFogTableMode];
     if (table == kFogTableNone) {
         c.fog[3] = 0.0f;  // the shader's fogfactor returns 1 (no fog)
