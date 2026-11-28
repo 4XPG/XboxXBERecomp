@@ -242,10 +242,6 @@ const char* kVsEpilogue = R"(
     }
     o.pos = q;
     o.d0 = saturate(oD0);
-    // Clear-day terrain programs pack the sun direction in c126: y is strongly negative when the sun is high.
-    // Their hemisphere blend then settles on the dark ground colour and leaves the map texture black, while the
-    // emulator shows the surface texture at full strength. When the sun points up, take the texture directly.
-    if (c[126].y < -0.5) o.d0 = float4(1, 1, 1, 1);
     o.d1 = saturate(oD1);
     o.b0 = saturate(oB0);
     o.b1 = saturate(oB1);
@@ -761,7 +757,7 @@ std::string ClipSnapshot(const Tok& k, const std::string& a, const std::string& 
     return "";
 }
 
-std::string VertexProgramHlsl(const std::vector<uint32_t>& prog, uint16_t regs, uint64_t decode) {
+std::string VertexProgramHlsl(const std::vector<uint32_t>& prog, uint16_t regs, uint64_t decode, bool terrain) {
     std::string s = Common();
     s += kVsHelpers;
     s += VsInputs(regs, decode);
@@ -801,7 +797,17 @@ std::string VertexProgramHlsl(const std::vector<uint32_t>& prog, uint16_t regs, 
         }
         if (k.f(3, 0, 1)) break;  // last instruction
     }
-    s += kVsEpilogue;
+    std::string epi = kVsEpilogue;
+    if (terrain) {
+        // Clear-day terrain programs pack the sun direction in c126: y is strongly negative when the sun is
+        // high. Their hemisphere blend settles on the dark ground colour (c123) and leaves the map texture
+        // black, while the emulator shows the sky/ambient level. Use c122 (the sky colour) for that case, and
+        // only for the terrain program so HUD, menus and the aircraft keep their own vertex colours.
+        size_t p = epi.rfind("return o;");
+        if (p != std::string::npos)
+            epi.insert(p, "    if (c[126].y < -0.5) o.d0 = float4(c[122].rgb, 1);\n");
+    }
+    s += epi;
     return s;
 }
 

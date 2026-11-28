@@ -2089,7 +2089,8 @@ std::string SpriteSizeHlsl(std::string s) {
 
 std::string VertexHlsl(const State& s, const Assembled& a, const DrawShaders& sh) {
     if (sh.prog) {
-        std::string src = VertexProgramHlsl(s.vs->program, a.regs, a.decode);
+        std::string src = VertexProgramHlsl(s.vs->program, a.regs, a.decode,
+                                           s.vs_handle == 0xB0104D41 || s.vs_handle == 0xB0104A81);
         return sh.sprite ? SpriteSizeHlsl(std::move(src)) : src;
     }
     return FixedVertexHlsl(a.regs, a.pretransformed, a.decode, sh.fk);
