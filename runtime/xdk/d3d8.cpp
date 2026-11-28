@@ -320,34 +320,33 @@ uint32_t NewSurface(uint32_t w, uint32_t h, uint32_t fmt, uint32_t bpp) {
 constexpr uint32_t kLightBank[] = {120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130,
                                      131, 132, 133, 134, 135, 136, 137, 138, 139};
 constexpr uint32_t kLightBankCount = sizeof(kLightBank) / sizeof(kLightBank[0]);
-std::array<std::array<float, 4>, kLightBankCount> g_light_bank{};
+std::array<std::array<float, 4>, kLightBankCount> g_light_bank{};  // the hardware's default lighting bank
+std::array<std::array<float, 4>, kLightBankCount> g_scene_bank{};  // the title's current scene lighting prepass
 bool g_light_bank_valid = false;
-
-// a register range the title just wrote: a bright sun colour marks the prepass lighting setup
+bool g_scene_bank_valid = false;
+// The title's per-draw blocks clear the light colour slots its programs do not use, so it expects the scene
+// prepass value to still be there. Its terrain pass (B0104A81) shades from that scene value, while the aircraft
+// was authored against the console's default bank (captured at device creation), which keeps its specular a
+// soft sheen instead of the white wash the brighter overlay-pass values gave it.
 void NoteLightBank(uint32_t first, uint32_t count) {
     if (first > 127 || 127 >= first + count) return;
     const auto& sun = g_state.vsc[127];
     if (sun[0] <= 1.0f && sun[1] <= 1.0f && sun[2] <= 1.0f) return;
     for (uint32_t i = 0; i < kLightBankCount; i++)
-        std::memcpy(g_light_bank[i].data(), g_state.vsc[kLightBank[i]].data(), sizeof(g_light_bank[i]));
-    g_light_bank_valid = true;
+        std::memcpy(g_scene_bank[i].data(), g_state.vsc[kLightBank[i]].data(), sizeof(g_scene_bank[i]));
+    g_scene_bank_valid = true;
 }
-
 // a program draw about to run: the zero bank slots get the prepass values back, the title's own kept
 void RestoreLightBank() {
-    if (!g_light_bank_valid) return;
+    const bool scene = g_scene_bank_valid && g_state.vs_handle == 0xB0104A81;
+    const auto& bank = scene ? g_scene_bank : g_light_bank;
+    if (!scene && !g_light_bank_valid) return;
     for (uint32_t i = 0; i < kLightBankCount; i++) {
         const auto& v = g_state.vsc[kLightBank[i]];
-        if (v[0] || v[1] || v[2] || v[3]) {
-            // the title writes the per-draw light values after the prepass; keep the newest ones, including the
-            // specular exponent in c136.w that is zero at the prepass
-            std::memcpy(g_light_bank[i].data(), v.data(), sizeof(g_light_bank[i]));
-            continue;
-        }
-        std::memcpy(g_state.vsc[kLightBank[i]].data(), g_light_bank[i].data(), sizeof(g_light_bank[i]));
+        if (v[0] || v[1] || v[2] || v[3]) continue;  // the title's own per-draw values stay
+        std::memcpy(g_state.vsc[kLightBank[i]].data(), bank[i].data(), sizeof(bank[i]));
     }
 }
-
 // The title calls the library's own D3DDevice_SetLight/LightEnable copies, so its enabled lights are the device's
 // linked list, not the runtime's hook. Mirror that list into the draw state: the FFP shader reads the light array
 // and the enable mask.

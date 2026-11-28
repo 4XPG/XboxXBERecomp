@@ -986,6 +986,7 @@ std::string PixelHlsl(const PixelKey& k) {
                         C = ps.Input(ParseIn((k.final_abcd >> 8) & 0xFF), false), D = ps.Input(ParseIn(k.final_abcd & 0xFF), false),
                         G = ps.Input(ParseIn((k.final_efg >> 8) & 0xFF), true);
             body += "float4 outc;\n";
+            // the title's own final combiner equations already blend the fog in where they want it
             body += "outc.rgb = " + D + " + lerp(" + C + ", " + B + ", " + A + ");\n";
             body += "outc.a = " + G + ";\n";
         } else {
