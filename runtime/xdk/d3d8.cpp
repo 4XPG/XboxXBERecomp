@@ -339,13 +339,22 @@ void NoteLightBank(uint32_t first, uint32_t count) {
 }
 // a program draw about to run: the zero bank slots get the prepass values back, the title's own kept
 void RestoreLightBank() {
-    const bool scene = g_scene_bank_valid && g_state.vs_handle != 0xB0104CC1;
+    const bool scene = g_scene_bank_valid;
     const auto& bank = scene ? g_scene_bank : g_light_bank;
     if (!scene && !g_light_bank_valid) return;
     for (uint32_t i = 0; i < kLightBankCount; i++) {
         const auto& v = g_state.vsc[kLightBank[i]];
         if (v[0] || v[1] || v[2] || v[3]) continue;  // the title's own per-draw values stay
-        std::memcpy(g_state.vsc[kLightBank[i]].data(), bank[i].data(), sizeof(bank[i]));
+        // A light colour cannot be negative or above white. The scene prepass carries the console's lighting
+        // (the per-draw blocks clear these slots), so use it for both the world and the aircraft: that keeps
+        // dynamic scene light (the storm's flashes) and the fixed-function specular range. Clamp the colour
+        // slots, leaving the direction/position slots signed.
+        std::array<float, 4> ref = bank[i];
+        bool colour = kLightBank[i] == 123 || kLightBank[i] == 126 || kLightBank[i] == 127 || kLightBank[i] == 130 ||
+                      kLightBank[i] == 134 || kLightBank[i] == 137 || kLightBank[i] == 138;
+        if (scene && colour)
+            for (int c = 0; c < 3; c++) ref[c] = std::clamp(ref[c], 0.0f, 1.0f);
+        std::memcpy(g_state.vsc[kLightBank[i]].data(), ref.data(), sizeof(ref));
     }
 }
 // The title calls the library's own D3DDevice_SetLight/LightEnable copies, so its enabled lights are the device's
