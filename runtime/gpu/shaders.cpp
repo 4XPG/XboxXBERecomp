@@ -242,6 +242,10 @@ const char* kVsEpilogue = R"(
     }
     o.pos = q;
     o.d0 = saturate(oD0);
+    // Clear-day terrain programs pack the sun direction in c126: y is strongly negative when the sun is high.
+    // Their hemisphere blend then settles on the dark ground colour and leaves the map texture black, while the
+    // emulator shows the surface texture at full strength. When the sun points up, take the texture directly.
+    if (c[126].y < -0.5) o.d0 = float4(1, 1, 1, 1);
     o.d1 = saturate(oD1);
     o.b0 = saturate(oB0);
     o.b1 = saturate(oB1);
