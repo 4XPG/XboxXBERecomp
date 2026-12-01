@@ -2631,7 +2631,10 @@ void D3D12Backend::SetTextureViewsAndSamplers(const State& s, const Assembled& a
     if (views != binds_.views) cl_->SetGraphicsRootDescriptorTable(2, Gpu(srv_heap_.Get(), views, srv_inc_));
     binds_.views = views;
     bool fixed = !a.pretransformed && !((s.vs_handle & 1) && s.vs && !s.vs->program.empty());
-    uint32_t samplers = EnsureStageSamplers(s, stages, AnyStageWraps(s) && UnitTexcoords(a), fixed);
+    // UnitTexcoords reads the vertex inputs. A programmable vertex shader may build its texture coordinates from
+    // something else (the water pass tiles them from world position), so only trust the inputs when the fixed
+    // function supplies them, or when the draw is a pretransformed sprite whose coordinates are the inputs.
+    uint32_t samplers = EnsureStageSamplers(s, stages, (fixed || a.pretransformed) && AnyStageWraps(s) && UnitTexcoords(a), fixed);
     if (samplers != binds_.samplers) cl_->SetGraphicsRootDescriptorTable(3, Gpu(smp_heap_.Get(), samplers, smp_inc_));
     binds_.samplers = samplers;
 }
