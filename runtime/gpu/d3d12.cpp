@@ -2215,16 +2215,17 @@ constexpr float kFogTableLinear = 3.0f;
 // internal: the vertex fog path, where oFog is the blend factor instead of the table's view depth
 constexpr float kFogTableVertex = 4.0f;
 
-// Table fog is applied to the view depth. The ground program (B0104D41) instead writes the D3D fog factor into
-// oFog, which the 4242 state's vertex-fog path consumes; the other passes use the table states.
+// Table fog is applied to the view depth. The ground (B0104D41) and water (B0104E11) programs instead write the
+// D3D fog factor into oFog, which the 4242 state's vertex-fog path consumes; the other passes use the table states.
 void FillFogConstants(const State& s, bool vertex_program, DrawConstants& c) {
-    // The terrain program computes its own distance fog into oFog; the 4242 state leaves the fog table at none on
-    // that pass, but the authored fog colour is present. Use the program's factor as vertex fog for the terrain
-    // only, so the cloud/HUD passes keep their state-driven fog.
+    // The ground program (B0104D41) and the water program (B0104E11) compute their own distance fog into oFog.
+    // The 4242 state leaves the fog table at none on those passes, but the authored fog colour is present. Use
+    // the program's factor as vertex fog for them only, so the cloud/HUD passes keep their state-driven fog.
     const bool terrain = s.vs_handle == 0xB0104D41;
-    if (!s.rs[kRsFogEnable] && !terrain) return;
-    // The state-driven passes use pixel (table) fog; the ground program supplies its own factor.
-    uint32_t table = terrain ? kFogTableVertex : s.rs[kRsFogTableMode];
+    const bool water = s.vs_handle == 0xB0104E11;
+    if (!s.rs[kRsFogEnable] && !terrain && !water) return;
+    // The state-driven passes use pixel (table) fog; the ground and water programs supply their own factor.
+    uint32_t table = (terrain || water) ? kFogTableVertex : s.rs[kRsFogTableMode];
     if (table == kFogTableNone) {
         c.fog[3] = 0.0f;  // the shader's fogfactor returns 1 (no fog)
         return;

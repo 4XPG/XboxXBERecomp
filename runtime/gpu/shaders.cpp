@@ -249,8 +249,9 @@ const char* kVsEpilogue = R"(
     o.tc1 = oT1;
     o.tc2 = oT2;
     o.tc3 = oT3;
-    // table fog is evaluated per pixel from the interpolated view depth; vertex fog (fogp.w 4) takes oFog
-    o.fogamt = fogfactor(fogp.w == 4 ? oFog.x : abs(p.w));
+    // table fog is evaluated per pixel from the interpolated view depth; vertex fog (fogp.w 4) takes oFog,
+    // which the program already wrote as the blend factor (1 clear, 0 fully fogged)
+    o.fogamt = fogp.w == 4 ? saturate(oFog.x) : fogfactor(abs(p.w));
     o.depth = abs(p.w);
     return o;
 }
