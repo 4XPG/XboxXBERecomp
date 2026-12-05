@@ -807,6 +807,12 @@ std::string VertexProgramHlsl(const std::vector<uint32_t>& prog, uint16_t regs, 
         size_t p = epi.rfind("return o;");
         if (p != std::string::npos) {
             epi.insert(p, "    if (c[126].y < -0.5) o.d0 = float4(c[122].rgb, 1);\n");
+            // The terrain program's diffuse alpha is the material alpha, which the console keeps opaque. The
+            // reserved light bank's alpha lanes are uninitialised (the title writes only each colour's RGB), so
+            // the computed oD0.a is ~0 and the blended surf/beach overlays vanish. Force an opaque diffuse:
+            // those overlays take their blend mask from the texture's alpha (the coast strip's surf ramp), not
+            // from the vertex alpha.
+            epi.insert(p, "    o.d0.a = 1;\n");
             // the terrain program writes the D3D fog factor into oFog: 1 clear, 0 fully fogged
             epi.insert(p, "    o.fogamt = saturate(oFog.x);\n");
         }
