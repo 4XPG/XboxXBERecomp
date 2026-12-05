@@ -800,13 +800,10 @@ std::string VertexProgramHlsl(const std::vector<uint32_t>& prog, uint16_t regs, 
     }
     std::string epi = kVsEpilogue;
     if (terrain) {
-        // Clear-day terrain programs pack the sun direction in c126: y is strongly negative when the sun is
-        // high. Their hemisphere blend settles on the dark ground colour (c123) and leaves the map texture
-        // black, while the emulator shows the sky/ambient level. Use c122 (the sky colour) for that case, and
-        // only for the terrain program so HUD, menus and the aircraft keep their own vertex colours.
+        // The program lights with oD0 = lerp(c122, c123, wrap(N.L)): the title fills c122/c123 from the material's
+        // ambient and diffuse (D3DDevice_GetMaterial), so it needs no help here once the device keeps the material.
         size_t p = epi.rfind("return o;");
         if (p != std::string::npos) {
-            epi.insert(p, "    if (c[126].y < -0.5) o.d0 = float4(c[122].rgb, 1);\n");
             // The terrain program's diffuse alpha is the material alpha, which the console keeps opaque. The
             // reserved light bank's alpha lanes are uninitialised (the title writes only each colour's RGB), so
             // the computed oD0.a is ~0 and the blended surf/beach overlays vanish. Force an opaque diffuse:

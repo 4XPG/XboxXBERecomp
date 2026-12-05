@@ -1012,8 +1012,12 @@ HLE_STDCALL(D3DDevice_SetTransform, 2) {
     return 0;
 }
 
+// The device copy is what the library's GetMaterial reads: titles build their own programs' lighting constants
+// from it (Deadly Skies' terrain and ship programs take ambient, diffuse and specular from it), so a material the
+// device never stored reads back as zero and those programs go dark.
 HLE_STDCALL(D3DDevice_SetMaterial, 1) {
     std::memcpy(g_state.material.data(), HostPtr(a[0]), 17 * 4);
+    if (XDK_CDevice_Material != xdk::kUnknown) std::memcpy(HostPtr(kDevice + XDK_CDevice_Material), HostPtr(a[0]), 17 * 4);
     return 0;
 }
 
