@@ -132,6 +132,9 @@ constexpr bool AllKnown(const LayoutKey (&keys)[N]) {
 #ifndef XDK_CDevice_ScreenSpaceOffset
 #define XDK_CDevice_ScreenSpaceOffset 0xFFFFFFFFu
 #endif
+#ifndef XDK_CDevice_Material
+#define XDK_CDevice_Material 0xFFFFFFFFu
+#endif
 #ifndef XDK_CDevice_AutoDepth
 #define XDK_CDevice_AutoDepth 0xFFFFFFFFu
 #endif
