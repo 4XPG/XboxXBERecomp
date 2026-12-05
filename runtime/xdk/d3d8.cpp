@@ -1408,6 +1408,9 @@ HLE_STDCALL(D3DDevice_SetPixelShader, 1) {
     SetSimple(gpu::kMPsDotMapping, d[55]);
     SetSimple(gpu::kMPsInputTexture, d[56]);
     SetComplex(gpu::kRsPsTextureModes, d[54]);
+    // pixel shader constants are device state, not part of the program: a title may set c0..c7 before binding
+    // the program that reads them, so resolve the stored values through this program's mapping again here
+    gpu::ApplyPixelConstants(g_state, 0, 16);
     return 0;
 }
 
