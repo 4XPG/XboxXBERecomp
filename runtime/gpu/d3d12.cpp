@@ -218,7 +218,8 @@ D3D12_BLEND_OP BlendOp(uint32_t v) {
 
 // D3DCMP_NEVER 0x200 to D3DCMP_ALWAYS 0x207, D3D12's order from 1
 D3D12_COMPARISON_FUNC Cmp(uint32_t v) {
-    uint32_t n = v >= 0x200 && v <= 0x207 ? v - 0x200 : 7;
+    // D3DCMP_NEVER 0x200 to D3DCMP_ALWAYS 0x207 on the inline stream; D3DRS_SHADOWFUNC keeps the plain 1 to 8
+    uint32_t n = v >= 0x200 && v <= 0x207 ? v - 0x200 : v >= 1 && v <= 8 ? v - 1 : 7;
     return D3D12_COMPARISON_FUNC(n + 1);
 }
 
