@@ -2517,6 +2517,40 @@ void D3D12Backend::CaptureInputs(const State& s, const Assembled& a, const DrawC
         for (uint32_t k = 0; k < n * 4; k++) fprintf(cap_, " %g", a.vertices[v * n * 4 + k]);
         fprintf(cap_, " ]");
     }
+    // the title's own buffers: each register as its float lanes, a D3DCOLOR as hex
+    for (uint32_t v = 0; a.vertices.empty() && v < std::min<uint32_t>(4, a.vertex_count); v++) {
+        fprintf(cap_, " [");
+        for (int r = 0; r < 16; r++) {
+            if (!(a.regs >> r & 1)) continue;
+            const VertexElement& e = a.elements[size_t(r)];
+            const VertexBuffer& vb = a.buffers[e.buffer];
+            size_t at = size_t(v) * vb.stride + e.offset;
+            int lanes = e.format == DXGI_FORMAT_R32_FLOAT            ? 1
+                        : e.format == DXGI_FORMAT_R32G32_FLOAT       ? 2
+                        : e.format == DXGI_FORMAT_R32G32B32_FLOAT    ? 3
+                        : e.format == DXGI_FORMAT_R32G32B32A32_FLOAT ? 4
+                                                                     : 0;
+            if (!vb.src || at + std::max(lanes * 4, 4) > vb.bytes) continue;
+            fprintf(cap_, " v%d", r);
+            if (!lanes) {
+                uint32_t raw;
+                std::memcpy(&raw, vb.src + at, sizeof(raw));
+                fprintf(cap_, " %08X", raw);
+            }
+            for (int k = 0; k < lanes; k++) {
+                float f;
+                std::memcpy(&f, vb.src + at + size_t(k) * 4, sizeof(f));
+                fprintf(cap_, " %g", f);
+            }
+        }
+        fprintf(cap_, " ]");
+    }
+    // each bound stage's states as the draw reads them, in the kTss order
+    for (int t = 0; t < 4; t++) {
+        if (!s.textures[size_t(t)]) continue;
+        fprintf(cap_, "\n     tss%d", t);
+        for (uint32_t i = 0; i < kTssCount; i++) fprintf(cap_, " %X", s.tss[size_t(t)][i]);
+    }
     for (int r = 0; r < kVsConstants; r++) {
         const auto& v = s.vsc[r];
         if (v[0] || v[1] || v[2] || v[3]) {
