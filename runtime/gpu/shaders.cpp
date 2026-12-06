@@ -397,7 +397,10 @@ std::string TexUv(const TexInfo& t, int i, const std::string& uv) {
     std::string n = "(" + uv + ")";
     if (t.rect) n += F(" / texsize[%d].xy", i);
     n += F(" + texsize[%d].zw", i);
-    if (!(t.flags & kTexTarget)) return n;
+    // A shadow buffer is read through the light's projection, not the screen: moving its reads by half a screen
+    // pixel's worth of coordinates compares each point against another point's depth, more texels away the farther
+    // the surface is.
+    if (!(t.flags & kTexTarget) || t.shadow) return n;
     std::string step = "ddx(" + n + ") + ddy(" + n + ")";
     return n + F(" + rtshift[%d] * (", i) + step + ")";
 }
