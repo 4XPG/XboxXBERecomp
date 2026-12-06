@@ -310,13 +310,11 @@ uint32_t NewSurface(uint32_t w, uint32_t h, uint32_t fmt, uint32_t bpp) {
     return hdr;
 }
 
-// The title's programmable vertex shaders read the fixed-function light and material state from the Xbox reserved
-// hardware vertex-constant bank (c[123], c[126], c[127], c[130], c[134], c[137], c[138]). The console's runtime
-// keeps that bank filled for its fixed pipeline; this runtime synthesises the state into its own draw cbuffer
-// instead, so a program reading the bank finds zeros and computes a black vertex colour. The title writes the bank
-// itself once per frame for the fixed-function prepass - a bright sun colour in c[127] - and that is the moment its
-// whole scene lighting is in the bank. Keep a copy of it then, and before a program draw refill the slots the title
-// has since cleared to zero, so its programs read a lit scene like they do on the console.
+// A fallback for a device that does not keep the material (no CDevice_Material in the image config). Deadly Skies
+// builds its programs' light colours in c[120]..c[139] as the material (D3DDevice_GetMaterial) times each light, so a
+// material that reads back as zero leaves those slots zero and the programs black. The title writes the bank once
+// per frame for the fixed-function prepass - a bright sun colour in c[127] - and that is the moment its whole scene
+// lighting is in the bank. Keep a copy of it then, and before a program draw refill the slots that are zero.
 constexpr uint32_t kLightBank[] = {120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130,
                                      131, 132, 133, 134, 135, 136, 137, 138, 139};
 constexpr uint32_t kLightBankCount = sizeof(kLightBank) / sizeof(kLightBank[0]);
@@ -399,7 +397,10 @@ void SyncDeferred() {
     // the XDK's inline SetTexture writes the device table directly, so the table is what the draw reads
     if (XDK_CDevice_Textures != xdk::kUnknown)
         for (uint32_t s = 0; s < 4; s++) g_state.textures[s] = Dev(kDevTextures + s * 4);
-    if ((g_state.vs_handle & 1) && g_state.vs && !g_state.vs->program.empty()) {
+    // Only where the device cannot keep the material: there the title's colours read back as zero. Where it does,
+    // a zero slot is a light the title turned off, and refilling it lights the aircraft with a white point light.
+    if (XDK_CDevice_Material == xdk::kUnknown && (g_state.vs_handle & 1) && g_state.vs &&
+        !g_state.vs->program.empty()) {
         RestoreLightBank();
     }
 }
