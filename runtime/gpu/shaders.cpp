@@ -964,6 +964,32 @@ std::string PixelHlsl(const PixelKey& k) {
         const char* type = t.shadow ? "Texture2D<float>" : t.kind == kTex3D ? "Texture3D" : t.kind == kTexCube ? "TextureCube" : "Texture2D";
         s += F("%s tex%d : register(t%d);\n%s smp%d : register(s%d);\n", type, i, i, t.shadow ? "SamplerComparisonState" : "SamplerState", i, i);
     }
+    if (k.sprite_uv) {
+        s += R"(// A pretransformed 2D draw sampled at the console's 640x480 pixel centres, half a pixel inside a quad
+// edge whose UVs sit on texel boundaries. On an upscaled target a host row can fall exactly on that edge,
+// half a texel above the first texel centre, and a bilinear tap blends the texel row above the cell in
+// as a line over the glyph. Pull a tap that sits in the screen-top or screen-left half of its texel back
+// to that texel's centre: edge taps then never blend the texel outside the cell, taps elsewhere keep the
+// host's smooth bilinear, and the bottom and right edges stay exactly as sampled, which packed tile
+// atlases rely on. The guard band just below a texel boundary takes the next centre instead, for the
+// taps whose interpolated UV lands an epsilon under the boundary they belong to.
+float2 spriteuv(float2 uv, float2 size, float scale) {
+    if (size.x <= 0 || size.y <= 0) return uv;
+    float2 du = ddx(uv) * size, dv = ddy(uv) * size;
+    float2 g = float2(du.x, dv.y);
+    float2 mag = max(abs(du), abs(dv));
+    float2 k = clamp(mag * scale / 0.5, 0.0, 1.0);
+    float2 sg = float2(g.x < 0 ? -1 : 1, g.y < 0 ? -1 : 1);
+    float2 t = uv * size;
+    float2 fl = floor(t);
+    float2 o = lerp(1.0 - (t - fl), t - fl, step(0.0, sg));
+    float2 centre = fl + 0.5;
+    float2 r = lerp(t, centre, k * (1.0 - step(0.5, o)));
+    r = lerp(r, centre + sg, k * step(0.998, o));
+    return r / size;
+}
+)";
+    }
     s += F("float4 main(VOut i, bool front : SV_IsFrontFace) : SV_Target {\n");
     s += "    float4 tc0 = i.tc0, tc1 = i.tc1, tc2 = i.tc2, tc3 = i.tc3;\n";
     s += k.two_sided ? "    float4 v0 = front ? i.d0 : i.b0, v1 = front ? i.d1 : i.b1;\n" : "    float4 v0 = i.d0, v1 = i.d1;\n";
@@ -1020,13 +1046,17 @@ std::string PixelHlsl(const PixelKey& k) {
             if (f[0] <= 1) break;
             const TexInfo& t = k.tex[i];
             std::string uv = TexUv(t, i, (k.proj >> i) & 1 ? F("tc%d.xy / tc%d.w", i, i) : F("tc%d.xy", i));
+            // a pretransformed sprite pulls its tap to the texel centre from the top/left (see spriteuv)
+            std::string sprite_uv = k.sprite_uv && (i || k.sprite_uv0) && t.kind == kTex2D && !(t.flags & (kTexTarget | kTexWide)) && !t.shadow
+                                        ? F("spriteuv(%s, texsize[%d].xy, zparams.w)", uv.c_str(), i)
+                                        : uv;
             std::string cube;
             if (t.shadow)
                 body += F("float4 t%d = shadow(tex%d, smp%d, ", i, i, i) + TexUv(t, i, F("tc%d.xy / tc%d.w", i, i)) +
                         F(", tc%d.z / tc%d.w, %d, i.pos.xy, texsize[%d].xy);\n", i, i, t.shadow, i);
             else if (t.kind == kTex2D && (t.flags & kTexWide))
                 body += F("float4 t%d = spreadtap(tex%d, smp%d, %s, spread[%d], %s);\n", i, i, i, uv.c_str(), i, Hooks().ReadScale(t).c_str());
-            else if (t.kind == kTex2D) body += F("float4 t%d = tex%d.Sample(smp%d, %s);\n", i, i, i, uv.c_str());
+            else if (t.kind == kTex2D) body += F("float4 t%d = tex%d.Sample(smp%d, %s);\n", i, i, i, sprite_uv.c_str());
             else if (t.kind == kTexCube && !(cube = Hooks().Cube(t, i, F("tc%d.xyz", i))).empty()) body += F("float4 t%d = %s;\n", i, cube.c_str());
             else if (t.kind) body += F("float4 t%d = tex%d.Sample(smp%d, tc%d.xyz);\n", i, i, i, i);
             else body += F("float4 t%d = float4(1,1,1,1);\n", i);
