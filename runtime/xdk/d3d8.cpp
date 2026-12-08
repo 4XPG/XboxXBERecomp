@@ -1430,23 +1430,6 @@ HLE_STDCALL(D3DDevice_SetPixelShaderConstant, 3) {
 
 // drawing
 
-HLE_STDCALL(D3DDevice_DrawVertices, 3) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
-    Walk(Dev(kDevPush));  // a visibility test begun since the last draw counts this one
-    SyncDeferred();
-    if (g_backend) g_backend->Draw(g_state, a[0], a[1], a[2], nullptr);
-    return 0;
-}
-
-HLE_STDCALL(D3DDevice_DrawIndexedVertices, 3) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
-    Walk(Dev(kDevPush));
-    SyncDeferred();
-    const uint8_t* indices = a[2] ? static_cast<const uint8_t*>(HostPtr(a[2])) : nullptr;
-    if (g_backend) g_backend->Draw(g_state, a[0], 0, a[1], indices);
-    return 0;
-}
-
 // DrawVerticesUP(prim, count, vertices, stride): the vertices are copied to a ring the render thread reads, stream 0
 // points there through a vertex buffer header for the draw. A half of the ring is written again once the draws
 // that read it are done.
@@ -1494,8 +1477,68 @@ uint32_t VertexBytes() {
     return fvf.stream_stride[0];
 }
 
+// A small draw from a single vertex buffer is taken at the call too, into the same ring. The render thread reads a
+// vertex buffer when it reaches the draw, which may be a frame after the call, and titles rewrite small dynamic buffers
+// in place every frame: Deadly Skies draws its title menu sprite from one buffer it refills each frame, and a render
+// thread a frame behind drew the menu's blink with the next frame's texture coordinates (a black bar). The console's
+// GPU reads such a draw long before the title writes the next frame. Large buffers are left to the late read: they are
+// the static meshes, and copying them every frame would cost far more than it guards.
+constexpr uint32_t kTakeNowBytes = 4096;
+
+// the bound format reads stream 0 alone: an FVF, or a declaration with no other stream
+bool OnlyStreamZero() {
+    if (!(g_state.vs_handle & 1)) return true;
+    if (!g_state.vs) return false;
+    for (int i = 1; i < 16; i++)
+        if (g_state.vs->stream_stride[i]) return false;
+    return true;
+}
+
+// draws from a copy of vertices [first, first + used) of stream 0, taken now; false when the draw is not a small one
+bool DrawTaken(uint32_t prim, uint32_t first, uint32_t used, uint32_t count, const uint16_t* indices) {
+    const auto stream = g_state.streams[0];
+    if (!stream.vb || !stream.stride || !used || used * uint64_t(stream.stride) > kTakeNowBytes || !OnlyStreamZero())
+        return false;
+    uint32_t data = R32(stream.vb + 4);
+    if (!data) return false;
+    const void* src = HostPtr(mem::VirtualFromPhysical(data) + first * stream.stride);
+    const uint32_t base = g_state.base_vertex;
+    g_state.streams[0] = {UpVertices(src, used * stream.stride), stream.stride};
+    g_state.base_vertex = 0;  // the copy starts at the first vertex the indices reach
+    g_backend->Draw(g_state, prim, 0, count, reinterpret_cast<const uint8_t*>(indices));
+    g_state.streams[0] = stream;
+    g_state.base_vertex = base;
+    return true;
+}
+
 uint32_t g_push_begin = 0;
 }  // namespace
+
+HLE_STDCALL(D3DDevice_DrawVertices, 3) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    Walk(Dev(kDevPush));  // a visibility test begun since the last draw counts this one
+    SyncDeferred();
+    if (!g_backend) return 0;
+    uint32_t prim = a[0], start = a[1], count = a[2];
+    if (!DrawTaken(prim, start, count, count, nullptr)) g_backend->Draw(g_state, prim, start, count, nullptr);
+    return 0;
+}
+
+HLE_STDCALL(D3DDevice_DrawIndexedVertices, 3) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    Walk(Dev(kDevPush));
+    SyncDeferred();
+    if (!g_backend) return 0;
+    uint32_t prim = a[0], count = a[1];
+    const uint16_t* indices = a[2] ? static_cast<const uint16_t*>(HostPtr(a[2])) : nullptr;
+    // the copy runs from the base vertex to the highest vertex the indices reach
+    if (indices && count) {
+        uint32_t used = *std::max_element(indices, indices + count) + 1u;
+        if (DrawTaken(prim, g_state.base_vertex, used, count, indices)) return 0;
+    }
+    g_backend->Draw(g_state, prim, 0, count, reinterpret_cast<const uint8_t*>(indices));
+    return 0;
+}
 
 // Begin/End immediate mode. Titles inline Begin and the vertex data calls, so their commands are read from the scratch buffer.
 namespace d3d {
