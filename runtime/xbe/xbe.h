@@ -41,6 +41,7 @@ struct Image {
     uint32_t entry = 0, kernel_thunk = 0, tls_addr = 0;
     uint32_t stack_commit = 0, heap_reserve = 0, heap_commit = 0;
     uint32_t cert = 0, title_id = 0, init_flags = 0;
+    uint32_t game_region = 0;  // the certificate's: 1 North America, 2 Japan, 4 the rest of the world
     bool debug = false;
     std::vector<Section> sections;
     std::vector<Library> libraries;
@@ -134,6 +135,7 @@ struct Image {
             libraries.push_back(l);
         }
         if (cert - base + 12 <= file.size()) title_id = U32(cert - base + 8);  // certificate +8 is the title id
+        if (cert - base + 0xA4 <= file.size()) game_region = U32(cert - base + 0xA0);
         if (tls_addr) {
             int64_t o = Offset(tls_addr);
             if (o >= 0) {

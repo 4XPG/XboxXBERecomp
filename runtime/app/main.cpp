@@ -10,6 +10,7 @@
 #include <timeapi.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
@@ -255,11 +256,19 @@ uint32_t RefreshRate() {
 
 }  // namespace
 
+namespace {
+std::atomic<uint32_t> g_console_refresh{60};
+}  // namespace
+
+uint32_t ConsoleRefresh() { return g_console_refresh.load(std::memory_order_relaxed); }
+void SetConsoleRefresh(uint32_t hz) { g_console_refresh.store(hz, std::memory_order_relaxed); }
+
 void Pace() {
     using clock = std::chrono::steady_clock;
     static clock::time_point next = clock::now();
     uint32_t cap = Get().fps_cap;
     if (cap == kFpsCapRefresh) cap = RefreshRate();
+    if (cap == kFpsCapConsole) cap = ConsoleRefresh();
     auto now = clock::now();
     if (!cap) {
         next = now;

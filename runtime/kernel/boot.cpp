@@ -97,6 +97,12 @@ bool Boot(std::vector<uint8_t> xbe, const std::string& xbe_name, const std::stri
         return false;
     }
     LOGI("boot: title %08X, entry %08X, %zu sections", img.title_id, img.entry, img.sections.size());
+    // a release for PAL consoles alone ran on their 50 Hz default: its frame counted timing (game clocks, cutscenes,
+    // their subtitles against the speech) runs a fifth fast at 60
+    if ((img.game_region & 7) == 4) {
+        app::SetConsoleRefresh(50);
+        LOGR("boot: a PAL release (game region %X), 50 Hz", img.game_region);
+    }
     for (auto& l : img.libraries) LOGI("boot: library %-8s %u.%u.%u", l.name.c_str(), l.major, l.minor, l.build);
 
     mem::ReserveImage(img.base, img.image_size);

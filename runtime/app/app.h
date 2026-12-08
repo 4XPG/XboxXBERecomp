@@ -15,12 +15,13 @@ namespace app {
 
 enum class DisplayMode : uint32_t { Fullscreen, Borderless, Windowed };
 inline constexpr uint32_t kFpsCapRefresh = 1;  // fps_cap: the monitor's refresh rate
+inline constexpr uint32_t kFpsCapConsole = 2;  // fps_cap: the console's, which a title presenting on the blank keeps to
 
 struct Settings {
     DisplayMode display_mode = DisplayMode::Borderless;
     uint32_t width = 0, height = 0;  // 0 is the desktop mode
     uint32_t render_percent = 100;   // of the output height
-    uint32_t fps_cap = 60;           // 0 unlimited, kFpsCapRefresh the monitor's refresh rate
+    uint32_t fps_cap = kFpsCapConsole;  // 0 unlimited, kFpsCapRefresh the monitor's refresh rate, else frames a second
     bool vsync = true;
     uint32_t aniso = 0;              // 0 as the game asks
     bool custom_textures = true;     // images in textures\replacement\ beside the exe replace the game's
@@ -106,5 +107,9 @@ extern const GameInfo kGame;
 
 // sleeps out the rest of the frame for the fps cap
 void Pace();
+// The console's vertical blank rate, which titles count their time in: 60 Hz, or 50 Hz for a release made for PAL
+// consoles alone, whose default display mode is 50 Hz. A title can ask for another in its present parameters.
+uint32_t ConsoleRefresh();
+void SetConsoleRefresh(uint32_t hz);
 
 }  // namespace app

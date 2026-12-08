@@ -504,13 +504,22 @@ void SetFrameBuffers(const char* caller, uint32_t pp) {
 constexpr bool kVBlank = XDK_CDevice_VBlankCount != xdk::kUnknown && XDK_CDevice_VBlankEvent != xdk::kUnknown &&
                          XDK_CDevice_VBlankCallback != xdk::kUnknown;
 
+// one vertical blank to the next at the console's refresh
+std::chrono::microseconds BlankPeriod() { return std::chrono::microseconds(1000000 / app::ConsoleRefresh()); }
+
+// pp's FullScreen_RefreshRateInHz: a title asking for 50 or 60 Hz gets it, 0 keeps the console's default
+void ApplyRefresh(uint32_t pp) {
+    uint32_t hz = R32(pp + 0x2C);
+    if (hz == 50 || hz == 60) app::SetConsoleRefresh(hz);
+}
+
 // what the library's vertical blank interrupt leaves for the title: count, event, callback
 void VerticalBlank(X86Context& ctx) {
     using clock = std::chrono::steady_clock;
     uint32_t info = mem::AllocSystem(12), shown = 0;
     auto next = clock::now();
     for (;;) {
-        next = std::max(next + std::chrono::microseconds(16667), clock::now());
+        next = std::max(next + BlankPeriod(), clock::now());
         std::this_thread::sleep_until(next);
         uint32_t count = Dev(XDK_CDevice_VBlankCount) + 1, swaps = Dev(kDevSwapCount);
         SetDev(XDK_CDevice_VBlankCount, count);
@@ -588,6 +597,7 @@ HLE_STDCALL(Direct3D_CreateDevice, 6) {
             if (kLightBank[i] == e.reg) std::memcpy(g_light_bank[i].data(), e.v, sizeof(e.v));
     }
     g_light_bank_valid = true;
+    ApplyRefresh(a[4]);
     SetFrameBuffers("CreateDevice", a[4]);
     // 60 Hz, widescreen
     if (XDK_CDevice_DisplayFlags != xdk::kUnknown) SetDev(XDK_CDevice_DisplayFlags, 0x400000 | (app::Widescreen() ? 0x10000 : 0));
@@ -711,20 +721,20 @@ HLE_STDCALL(D3D_MakeRequestedSpace, 2) {
 }
 
 HLE_STDCALL(D3DDevice_BlockUntilVerticalBlank, 0) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(16));
+    std::this_thread::sleep_for(BlankPeriod());
     return 0;
 }
-// (status): D3DRASTER_STATUS {InVBlank, ScanLine} on a 60 Hz frame clock. The library reads the GPU's scanline,
-// which counts the front buffer's lines, then the blank: 45 lines per 480 shown, as on NTSC.
+// (status): D3DRASTER_STATUS {InVBlank, ScanLine} on the console's frame clock. The library reads the GPU's scanline,
+// which counts the front buffer's lines, then the blank: 45 lines per 480 shown at 60 Hz (NTSC), 49 per 576 at 50 (PAL).
 HLE_STDCALL(D3DDevice_GetRasterStatus, 1) {
-    constexpr int64_t kFrameMicroseconds = 16667;
-    constexpr uint32_t kBlankLines = 45;
-    constexpr uint32_t kShownLines = 480;
-    uint32_t shown = g_buffers[0] ? (R32(g_buffers[0] + 0x10) >> 12 & 0xFFF) + 1 : kShownLines;
-    uint32_t lines = shown + shown * kBlankLines / kShownLines;
+    const bool pal = app::ConsoleRefresh() == 50;
+    const int64_t frame_us = BlankPeriod().count();
+    const uint32_t blank_lines = pal ? 49 : 45, full_lines = pal ? 576 : 480;
+    uint32_t shown = g_buffers[0] ? (R32(g_buffers[0] + 0x10) >> 12 & 0xFFF) + 1 : full_lines;
+    uint32_t lines = shown + shown * blank_lines / full_lines;
     auto now = std::chrono::steady_clock::now().time_since_epoch();
-    int64_t into_frame = std::chrono::duration_cast<std::chrono::microseconds>(now).count() % kFrameMicroseconds;
-    uint32_t line = uint32_t(into_frame * lines / kFrameMicroseconds);
+    int64_t into_frame = std::chrono::duration_cast<std::chrono::microseconds>(now).count() % frame_us;
+    uint32_t line = uint32_t(into_frame * lines / frame_us);
     W32(a[0], line >= shown);
     W32(a[0] + 4, line < shown ? line : 0);
     return 0;
@@ -879,6 +889,7 @@ HLE_STDCALL(D3DDevice_Reset, 1) {
     constexpr uint32_t kClearTargetAndZ = 3;
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     ApplyRenderTarget(ctx, g_buffers[1], g_depth);
+    ApplyRefresh(a[0]);
     SetFrameBuffers("Reset", a[0]);
     if (g_backend) g_backend->Clear(g_state, 0, nullptr, kClearTargetAndZ, 0, 1.0f, 0);
     return 0;
