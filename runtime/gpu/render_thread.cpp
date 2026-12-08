@@ -513,6 +513,7 @@ private:
     // between the two frames' arrivals. The picture runs one title frame behind.
     struct DrawRec {
         uint64_t key = 0;
+        uint64_t loose = 0;  // the key without textures and count: an animated texture, a level of detail
         int32_t match = -1;  // the frame before's draw this one continues
         std::array<std::array<float, 4>, 192> vsc{};
         std::array<std::array<float, 16>, 3> xf{};  // view, projection, world
@@ -530,18 +531,28 @@ private:
     };
     static constexpr uint32_t kXf[3] = {2, 3, 256};  // D3DTS_VIEW, D3DTS_PROJECTION, D3DTS_WORLD
 
-    static uint64_t DrawKey(const State& s, uint32_t prim, uint32_t count) {
+    static uint64_t LooseKey(const State& s, uint32_t prim) {
         uint64_t h = 1469598103934665603ull;
         auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
         mix(s.vs_handle);
         mix(s.ps ? s.ps->handle : 0);
         mix(prim);
-        mix(count);
         mix(s.streams[0].stride);
         mix(s.rt.format);  // the title turns its frame buffers' memory each frame: not their address
         mix(s.rt.size);
-        // the render thread's textures are header copies, made anew each frame: the texture is its data
-        for (uint32_t t : s.textures) mix(t ? kernel::R32(t + 4) : 0);
+        return h;
+    }
+
+    uint64_t DrawKey(const State& s, uint32_t prim, uint32_t count) const {
+        uint64_t h = LooseKey(s, prim);
+        auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+        mix(count);
+        // the render thread's textures are header copies, made anew each frame: the texture is its data. A target the
+        // title drew is a texture by its place in the frame, not its memory, which turns like the frame buffers'.
+        for (uint32_t t : s.textures) {
+            uint32_t data = t ? kernel::R32(t + 4) : 0;
+            mix(drawn_.count(data & kPhysMask) ? kDrawnTexture : data);
+        }
         return h;
     }
 
@@ -580,8 +591,10 @@ private:
 
     // the draw state as the live command list reaches a draw: its key and transforms
     void RecordDraw(uint32_t prim, uint32_t count) {
+        if (state_.rt.data) drawn_.insert(state_.rt.data & kPhysMask);
         DrawRec& d = rec_.draws.emplace_back();
         d.key = DrawKey(state_, prim, count);
+        d.loose = LooseKey(state_, prim);
         d.vsc = state_.vsc;
         for (int i = 0; i < 3; i++) d.xf[i] = state_.transforms[kXf[i]];
     }
@@ -589,21 +602,91 @@ private:
     void KeepFrame(const Surface& front) {
         rec_.front = front;
         rec_.at = Clock::now();
-        // each draw continues the frame before's draw of the same key and order among that key
-        std::unordered_map<uint64_t, std::vector<int32_t>> by_key;
-        for (size_t i = 0; i < shown_.draws.size(); i++) by_key[shown_.draws[i].key].push_back(int32_t(i));
-        std::unordered_map<uint64_t, size_t> seen;
-        for (DrawRec& d : rec_.draws) {
-            size_t k = seen[d.key]++;
-            auto it = by_key.find(d.key);
-            d.match = it != by_key.end() && k < it->second.size() ? it->second[k] : -1;
-        }
+        Match();
         before_ = std::move(shown_.draws);
         bool first = shown_.at == Clock::time_point{};
         shown_ = std::move(rec_);
         rec_ = Frame{};
         if (first) next_show_ = Clock::now();
         inner_->EndFrame(front);
+    }
+
+    // a draw's row: one vertex constant, or a row of the view, projection or world
+    static constexpr size_t kRows = 192 + 12;
+    static const float* Row(const DrawRec& d, size_t r) {
+        return r < 192 ? d.vsc[r].data() : &d.xf[(r - 192) / 4][(r - 192) % 4 * 4];
+    }
+
+    // Each of rec_'s draws continues one of shown_'s. First the draw of the same key and order among that key, the
+    // title drawing its frame the same way each time. Draws left over (a texture that animates, a level of detail
+    // that changed, a draw that traded its texture with another: the sea and a hidden copy of itself, every 10
+    // frames) then continue the nearest of those left of the same loose key. A pair whose transforms jump, which
+    // would not be blended, is not made.
+    void Match() {
+        std::vector<char> taken(shown_.draws.size());
+        std::unordered_map<uint64_t, std::vector<int32_t>> by_key;
+        for (size_t i = 0; i < shown_.draws.size(); i++) by_key[shown_.draws[i].key].push_back(int32_t(i));
+        std::unordered_map<uint64_t, size_t> seen;
+        for (DrawRec& d : rec_.draws) {
+            size_t k = seen[d.key]++;
+            auto it = by_key.find(d.key);
+            if (it == by_key.end() || k >= it->second.size()) continue;
+            int32_t f = it->second[k];
+            if (!Continues(shown_.draws[size_t(f)], d)) continue;
+            d.match = f;
+            taken[size_t(f)] = 1;
+        }
+        std::unordered_map<uint64_t, std::pair<std::vector<int32_t>, std::vector<int32_t>>> groups;
+        for (size_t i = 0; i < shown_.draws.size(); i++)
+            if (!taken[i]) groups[shown_.draws[i].loose].first.push_back(int32_t(i));
+        for (size_t i = 0; i < rec_.draws.size(); i++)
+            if (rec_.draws[i].match < 0) groups[rec_.draws[i].loose].second.push_back(int32_t(i));
+        for (auto& [k, g] : groups) Pair(g.first, g.second, taken);
+    }
+
+    // to's draws continue from's, nearest first
+    void Pair(const std::vector<int32_t>& from, const std::vector<int32_t>& to, std::vector<char>& taken) {
+        if (from.empty() || to.empty()) return;
+        const DrawRec& first = shown_.draws[size_t(from[0])];
+        rows_.clear();
+        for (size_t r = 0; r < kRows; r++) {
+            const float* a = Row(first, r);
+            auto differs = [&](const DrawRec& d) { return std::memcmp(Row(d, r), a, 16) != 0; };
+            bool varies = false;
+            for (int32_t i : from) varies = varies || differs(shown_.draws[size_t(i)]);
+            for (int32_t i : to) varies = varies || differs(rec_.draws[size_t(i)]);
+            if (varies) rows_.push_back(r);
+        }
+        pairs_.clear();
+        for (int32_t t : to)
+            for (int32_t f : from) {
+                float d = 0;
+                for (size_t r : rows_) {
+                    const float *x = Row(rec_.draws[size_t(t)], r), *y = Row(shown_.draws[size_t(f)], r);
+                    for (int i = 0; i < 4; i++) d += (x[i] - y[i]) * (x[i] - y[i]);
+                }
+                pairs_.push_back({d, {t, f}});
+            }
+        std::stable_sort(pairs_.begin(), pairs_.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
+        for (const auto& [d, tf] : pairs_) {
+            DrawRec& next = rec_.draws[size_t(tf.first)];
+            if (next.match >= 0 || taken[size_t(tf.second)]) continue;
+            if (!Continues(shown_.draws[size_t(tf.second)], next)) continue;
+            next.match = tf.second;
+            taken[size_t(tf.second)] = 1;
+        }
+    }
+
+    // from's transforms move on to to's: most of the rows that changed did not jump
+    static bool Continues(const DrawRec& from, const DrawRec& to) {
+        int moved = 0, jumped = 0;
+        for (size_t r = 0; r < kRows; r++) {
+            const float *a = Row(from, r), *b = Row(to, r);
+            if (std::memcmp(a, b, 16) == 0) continue;
+            moved++;
+            jumped += Jumps(a, b);
+        }
+        return jumped * 2 <= moved;
     }
 
     // a part (row) moved more than half its own size: a camera cut or a new effect, not motion
@@ -721,6 +804,11 @@ private:
     std::vector<DrawRec> before_;  // the frame before shown_'s draws, what they move from
     State replay_;
     Clock::time_point next_show_{};
+    std::vector<size_t> rows_;  // Pair's
+    std::vector<std::pair<float, std::pair<int32_t, int32_t>>> pairs_;
+    std::unordered_set<uint32_t> drawn_;  // the targets the title has drawn, by physical address
+    static constexpr uint32_t kPhysMask = 0x1FFFFFFF;
+    static constexpr uint64_t kDrawnTexture = ~0ull;
 
     std::mutex m_;
     std::condition_variable cv_, done_cv_;

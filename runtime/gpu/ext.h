@@ -37,6 +37,7 @@ struct Target {
     float range = 1;         // colour held divided by it until the extension resolves the target
     uint64_t tag = ~0ull;    // the extension's
     uint64_t replay_pass = 0;  // frame interpolation: the replay that last drew it
+    uint64_t frame_drawn = ~0ull;  // frame interpolation: the title's frame that last drew it
 };
 
 // what the renderer lends an extension, on the render thread

@@ -755,7 +755,12 @@ private:
     uint64_t replay_pass_ = 0;
     bool replay_partial_ = false;  // the replay left out a copy the CPU made: its front buffer is not the frame
     Target held_;                  // the title's last frame as it ended, shown when a replay cannot stand for it
-    void Hold(Target& t);
+    // a title frame's reads of targets it had not drawn yet (an earlier frame's picture), copied as it first read
+    // them: its replays read these, not what an earlier replay left there. inputs_ are the replayed frame's,
+    // inputs_next_ the frame the title is drawing.
+    std::unordered_map<uint64_t, Target> inputs_, inputs_next_;
+    void Snapshot(Target& to, Target& from);
+    void Hold(Target& t) { Snapshot(held_, t); }
     std::filesystem::path cap_dir_;
     uint32_t cap_i_ = 0;
     uint32_t cap_rt_ = 0;
@@ -1228,10 +1233,12 @@ bool D3D12Backend::BindTargets(const State& s) {
         if (LatchCpuWrite(*rt)) UploadTarget(*rt, s.rt);
         Transition(rt->res.Get(), rt->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
         rt->drawn = true;
+        rt->frame_drawn = frame_;
     }
     if (ds) {
         Transition(ds->res.Get(), ds->state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
         ds->drawn = true;
+        ds->frame_drawn = frame_;
     }
     if (rt != bound_rt_ || ds != bound_ds_) {
         D3D12_CPU_DESCRIPTOR_HANDLE rh = rt ? Cpu(rtv_heap_.Get(), rt->view, rtv_inc_) : D3D12_CPU_DESCRIPTOR_HANDLE{};
@@ -1289,6 +1296,7 @@ void D3D12Backend::DrawDepthCopy(Target& src, Target& dst, ID3D12PipelineState* 
     Alloc cb = Upload(256, 256);
     DrawFullScreen(pso, cb.gpu, slot);
     dst.drawn = true;
+    dst.frame_drawn = frame_;
     bound_rt_ = bound_ds_ = nullptr;
 }
 
@@ -1982,12 +1990,30 @@ ID3D12Resource* D3D12Backend::BindTexture(const State& s, int stage, DrawTexture
     uint64_t alt = 0;
     bool box = true;
     if (ext_) ext_->Sample(d.data, fi.depth, stage, alt, stages.k[stage], box);
-    auto tit = targets_.find(SizedTargetKey(d.data, fi.depth, d.width, d.height) | alt);
-    // a replay samples what it drew, else what the title's frame left (drawn before the replay began)
-    if (replay_ && tit == targets_.end()) tit = targets_.find((SizedTargetKey(d.data, fi.depth, d.width, d.height) & ~kReplayKey) | alt);
-    if (tit != targets_.end() && !d.cube && d.depth == 1 && !fi.compressed) {
-        return BindTargetTexture(s, stage, d, tit->second, box, stages);
+    uint64_t key = SizedTargetKey(d.data, fi.depth, d.width, d.height) | alt;
+    auto tit = targets_.find(key);
+    Target* hit = tit != targets_.end() ? &tit->second : nullptr;
+    bool as_target = !d.cube && d.depth == 1 && !fi.compressed;
+    if (replay_ && !(hit && hit->replay_pass == replay_pass_)) {
+        // a replay samples what it drew, else what its title frame read there, else what the title's frame left
+        uint64_t live = key & ~kReplayKey;
+        auto in = inputs_.find(live);
+        if (in != inputs_.end() && in->second.frame_drawn + 1 == frame_) {
+            hit = &in->second;
+        } else if (!hit) {
+            auto lt = targets_.find(live);
+            if (lt != targets_.end()) hit = &lt->second;
+        }
+    } else if (!replay_ && hit && as_target && !hit->depth && hit->frame_drawn != frame_ &&
+               app::Get().frame_interpolation) {
+        // the title's frame reads a target it has not drawn yet: an earlier frame's picture, kept for its replays
+        Target& in = inputs_next_[key];
+        if (in.frame_drawn != frame_) {
+            Snapshot(in, *hit);
+            in.frame_drawn = frame_;
+        }
     }
+    if (hit && as_target) return BindTargetTexture(s, stage, d, *hit, box, stages);
     return BindGuestTexture(s, stage, d, fi, stages);
 }
 
@@ -3150,6 +3176,7 @@ void D3D12Backend::ClearTarget(Target& t, const State& s, const ClearArgs& c, st
         }
     }
     t.drawn = true;
+    t.frame_drawn = frame_;
 }
 
 // ClearChannels' pipeline for the target format and channel mask, kept in blit_psos_; null when it can't be made
@@ -3313,6 +3340,7 @@ void D3D12Backend::CopyByDraw(const Target& src_t, ID3D12Resource* src_res, D3D1
         Blit(src_res, src_t.fmt, uv, o);
     }
     dst_t.drawn = true;
+    dst_t.frame_drawn = frame_;
     bound_rt_ = bound_ds_ = nullptr;
 }
 
@@ -3350,6 +3378,7 @@ void D3D12Backend::CopyByRegion(const Target& src_t, ID3D12Resource* src_res, D3
         cl_->CopyTextureRegion(&dl, dx, dy, 0, &sl, &b);
     }
     dst_t.drawn = true;
+    dst_t.frame_drawn = frame_;
     bound_rt_ = bound_ds_ = nullptr;
 }
 
@@ -3628,29 +3657,33 @@ void D3D12Backend::ShowReplay(const Surface& front) {
     CountFps();
 }
 
-// a copy of the frame as it ended: the title draws its next frame into the same memory
-void D3D12Backend::Hold(Target& t) {
+// a copy of a target as it is now: the title draws its next frame into the same memory
+void D3D12Backend::Snapshot(Target& to, Target& t) {
     D3D12_RESOURCE_DESC d = t.res->GetDesc();
-    D3D12_RESOURCE_DESC had = held_.res ? held_.res->GetDesc() : D3D12_RESOURCE_DESC{};
+    D3D12_RESOURCE_DESC had = to.res ? to.res->GetDesc() : D3D12_RESOURCE_DESC{};
     had.Flags = d.Flags;
-    if (!held_.res || std::memcmp(&had, &d, sizeof(d)) != 0) {
-        if (held_.res) Release(held_.res);
-        held_ = Target{};
+    if (!to.res || std::memcmp(&had, &d, sizeof(d)) != 0) {
+        if (to.res) Release(to.res);
+        to = Target{};
         D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
         d.Flags = D3D12_RESOURCE_FLAG_NONE;
         if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                                 IID_PPV_ARGS(&held_.res)))) {
-            held_.res.Reset();
+                                                 IID_PPV_ARGS(&to.res)))) {
+            to.res.Reset();
             return;
         }
-        held_.state = D3D12_RESOURCE_STATE_COPY_DEST;
-        d = t.res->GetDesc();
+        to.state = D3D12_RESOURCE_STATE_COPY_DEST;
     }
-    held_.fmt = t.fmt;
-    held_.w = t.w, held_.h = t.h, held_.gw = t.gw, held_.gh = t.gh;
+    to.fmt = t.fmt;
+    to.w = t.w, to.h = t.h, to.gw = t.gw, to.gh = t.gh;
+    to.depth = t.depth;
+    to.data = t.data, to.bytes = t.bytes;
+    to.range = t.range, to.tag = t.tag;
+    to.epoch = ~0ull;  // never reloaded from guest memory: it is the picture as it was
+    to.drawn = true;
     Transition(t.res.Get(), t.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    Transition(held_.res.Get(), held_.state, D3D12_RESOURCE_STATE_COPY_DEST);
-    cl_->CopyResource(held_.res.Get(), t.res.Get());
+    Transition(to.res.Get(), to.state, D3D12_RESOURCE_STATE_COPY_DEST);
+    cl_->CopyResource(to.res.Get(), t.res.Get());
 }
 
 void D3D12Backend::Present(const Surface& front) { PresentFrame(front, true); }
@@ -3684,6 +3717,7 @@ void D3D12Backend::PresentFrame(const Surface& front, bool show) {
 
     presents_++;
     presents_seen_.store(presents_);
+    if (!show) std::swap(inputs_, inputs_next_);  // the frame's reads, for its replays
     frame_++;
     ReleaseOldTextures();
     ResetFrame();
