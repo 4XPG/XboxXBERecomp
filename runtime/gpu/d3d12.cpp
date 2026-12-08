@@ -463,6 +463,9 @@ public:
     void Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects, uint32_t dst_points,
               float src_kx, float src_ky) override;
     void Present(const Surface& front) override;
+    void EndFrame(const Surface& front) override;
+    void SetReplay(bool on) override;
+    void ShowReplay(const Surface& front) override;
     void WaitGpuFrame(uint64_t n) override;
     void Sync(uint32_t data, uint32_t size) override;
     void SyncLate(uint32_t data) override;
@@ -619,6 +622,7 @@ private:
     void ResizeSwap();
     void UploadGammaRamp();
     void DrawFrame(Target* t, uint32_t bi);
+    void PresentFrame(const Surface& front, bool show);
     void BlitFrame(Target& t);
     void RenderUi();
     void ReleaseOldTextures();
@@ -744,6 +748,14 @@ private:
     Extension* ext_ = nullptr;
     // one frame capture: every draw in a text file, each target as the frame leaves it, the textures it read
     FILE* cap_ = nullptr;
+    // frame interpolation: replayed frames draw to targets of their own, keyed with kReplayKey; the capture is set
+    // aside meanwhile
+    bool replay_ = false;
+    FILE* replay_cap_ = nullptr;
+    uint64_t replay_pass_ = 0;
+    bool replay_partial_ = false;  // the replay left out a copy the CPU made: its front buffer is not the frame
+    Target held_;                  // the title's last frame as it ended, shown when a replay cannot stand for it
+    void Hold(Target& t);
     std::filesystem::path cap_dir_;
     uint32_t cap_i_ = 0;
     uint32_t cap_rt_ = 0;
@@ -1132,6 +1144,8 @@ bool D3D12Backend::CreateTargetView(Target& t) {
 
 // targets_ key of a surface's colour or depth target
 uint64_t TargetMapKey(uint32_t data, bool depth) { return uint64_t(data) << 1 | (depth ? 1 : 0); }
+// a replayed frame's own target for the surface: the bit above the address
+constexpr uint64_t kReplayKey = 1ull << 33;
 
 // a smaller depth surface's console size, above the address bits
 constexpr int kKeyWidthShift = 34;
@@ -1139,7 +1153,7 @@ constexpr int kKeyHeightShift = 48;
 
 // a smaller depth surface laid on the depth buffer's memory is a target of its own
 uint64_t D3D12Backend::SizedTargetKey(uint32_t data, bool depth, uint32_t gw, uint32_t gh) const {
-    uint64_t key = TargetMapKey(data, depth);
+    uint64_t key = TargetMapKey(data, depth) | (replay_ ? kReplayKey : 0);
     bool small_depth = depth && (gw != guest_w_ || gh != guest_h_);
     if (!small_depth) return key;
     return key | uint64_t(gw) << kKeyWidthShift | uint64_t(gh) << kKeyHeightShift;
@@ -1174,7 +1188,10 @@ Target* D3D12Backend::EnsureTarget(const Surface& s, bool depth) {
     if (ext_ && !ext_->TargetKey(s, depth, alt)) return nullptr;
     TargetSlot slot = FindTargetSlot(s, depth, alt);
     UpdateTargetUsed(slot.data);
-    if (slot.sized) return &slot.it->second;
+    if (slot.sized) {
+        if (replay_) slot.it->second.replay_pass = replay_pass_;
+        return &slot.it->second;
+    }
     if (slot.it != targets_.end()) ReleaseTarget(slot.it);
     Target t;
     t.depth = depth;
@@ -1189,6 +1206,7 @@ Target* D3D12Backend::EnsureTarget(const Surface& s, bool depth) {
     if (depth) t.bytes = slot.gw * slot.gh * 4;
     t.epoch = DirtyEpoch(slot.data);
     t.sig = MemSig(slot.data, t.bytes);
+    if (replay_) t.replay_pass = replay_pass_;
     auto& ref = targets_[slot.key] = std::move(t);
     return &ref;
 }
@@ -1965,6 +1983,8 @@ ID3D12Resource* D3D12Backend::BindTexture(const State& s, int stage, DrawTexture
     bool box = true;
     if (ext_) ext_->Sample(d.data, fi.depth, stage, alt, stages.k[stage], box);
     auto tit = targets_.find(SizedTargetKey(d.data, fi.depth, d.width, d.height) | alt);
+    // a replay samples what it drew, else what the title's frame left (drawn before the replay began)
+    if (replay_ && tit == targets_.end()) tit = targets_.find((SizedTargetKey(d.data, fi.depth, d.width, d.height) & ~kReplayKey) | alt);
     if (tit != targets_.end() && !d.cube && d.depth == 1 && !fi.compressed) {
         return BindTargetTexture(s, stage, d, tit->second, box, stages);
     }
@@ -2796,7 +2816,7 @@ bool D3D12Backend::EnsureQueries() {
 
 // a draw while the title counts visible pixels gets an occlusion query of its own, kNoQuery otherwise
 uint32_t D3D12Backend::BeginCountedDraw(const State& s) {
-    if (!s.simple[kMCountEnable >> 2] || !EnsureQueries()) return kNoQuery;
+    if (replay_ || !s.simple[kMCountEnable >> 2] || !EnsureQueries()) return kNoQuery;
     uint32_t query = query_next_++ % kQueries;
     cl_->BeginQuery(query_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, query);
     return query;
@@ -3342,7 +3362,12 @@ void D3D12Backend::Copy(const Surface& src, const Surface& dst, uint32_t count, 
         if (src_t) from = src_t->drawn ? "target" : "idle target";
         fprintf(cap_, "%04u copy %08X %s to %08X\n", cap_i_++, src.data, from, dst.data);
     }
-    // pixels the CPU made: the copy happens in memory, textures and targets pick it up from there
+    // pixels the CPU made: the copy happens in memory, textures and targets pick it up from there; a replay copies
+    // only what it drew, the title's frame did the rest
+    if (replay_ && (!src_t || !src_t->drawn)) {
+        replay_partial_ = true;
+        return;
+    }
     if (!src_t || !src_t->drawn) {
         if (!CopySurfaceMemory(src, dst, count, src_rects, dst_points)) {
             LOG_FIRST(8, "d3d12: CopyRects %08X to %08X skipped", src.data, dst.data);
@@ -3563,7 +3588,75 @@ void LogPerf() {
     }
 }
 
-void D3D12Backend::Present(const Surface& front) {
+void D3D12Backend::SetReplay(bool on) {
+    if (on == replay_) return;
+    replay_ = on;
+    if (on) {
+        replay_pass_++;
+        replay_partial_ = false;
+        replay_cap_ = cap_;
+        cap_ = nullptr;
+    } else {
+        cap_ = replay_cap_;
+        replay_cap_ = nullptr;
+    }
+    bound_rt_ = bound_ds_ = nullptr;
+}
+
+// the replayed frame between the title's: shown, then recording goes on in the same frame's allocator
+void D3D12Backend::ShowReplay(const Surface& front) {
+    PerfScope perf_present{g_perf.present};
+    ResizeSwap();
+    // the replay's front buffer when it drew the whole frame, else the title's frame as it ended
+    Target* t = nullptr;
+    if (replay_ && !replay_partial_) {
+        t = FindTarget(front, false);
+        if (t && t->replay_pass != replay_pass_) t = nullptr;
+    }
+    if (t) Resolve(*t);
+    else if (held_.res) t = &held_;
+    if (ramp_dirty_) UploadGammaRamp();
+    Transition(lut_.Get(), lut_state_, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    DrawFrame(t, swap_->GetCurrentBackBufferIndex());
+    Submit(false);
+    bool vsync = app::Get().vsync;
+    auto perf_swap = PerfClock::now();
+    swap_->Present(vsync ? 1 : 0, !vsync && tearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
+    g_perf.swap += PerfMs(perf_swap);
+    cl_->Reset(CurrentFrame().alloc.Get(), nullptr);
+    Begin();
+    CountFps();
+}
+
+// a copy of the frame as it ended: the title draws its next frame into the same memory
+void D3D12Backend::Hold(Target& t) {
+    D3D12_RESOURCE_DESC d = t.res->GetDesc();
+    D3D12_RESOURCE_DESC had = held_.res ? held_.res->GetDesc() : D3D12_RESOURCE_DESC{};
+    had.Flags = d.Flags;
+    if (!held_.res || std::memcmp(&had, &d, sizeof(d)) != 0) {
+        if (held_.res) Release(held_.res);
+        held_ = Target{};
+        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+        d.Flags = D3D12_RESOURCE_FLAG_NONE;
+        if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                 IID_PPV_ARGS(&held_.res)))) {
+            held_.res.Reset();
+            return;
+        }
+        held_.state = D3D12_RESOURCE_STATE_COPY_DEST;
+        d = t.res->GetDesc();
+    }
+    held_.fmt = t.fmt;
+    held_.w = t.w, held_.h = t.h, held_.gw = t.gw, held_.gh = t.gh;
+    Transition(t.res.Get(), t.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    Transition(held_.res.Get(), held_.state, D3D12_RESOURCE_STATE_COPY_DEST);
+    cl_->CopyResource(held_.res.Get(), t.res.Get());
+}
+
+void D3D12Backend::Present(const Surface& front) { PresentFrame(front, true); }
+void D3D12Backend::EndFrame(const Surface& front) { PresentFrame(front, false); }
+
+void D3D12Backend::PresentFrame(const Surface& front, bool show) {
     PerfScope perf_present{g_perf.present};
     if (cap_) {
         FinishCapture(front);
@@ -3577,22 +3670,24 @@ void D3D12Backend::Present(const Surface& front) {
     if (ramp_dirty_) UploadGammaRamp();
     Transition(lut_.Get(), lut_state_, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
-    uint32_t bi = swap_->GetCurrentBackBufferIndex();
-    DrawFrame(t, bi);
+    if (show) DrawFrame(t, swap_->GetCurrentBackBufferIndex());
+    else if (t) Hold(*t);
     Submit(false);
     present_fence_[presents_ % (kFrames + 1)].store(fence_value_);
     DeliverReports();
-    bool vsync = app::Get().vsync;
-    auto perf_swap = PerfClock::now();
-    swap_->Present(vsync ? 1 : 0, !vsync && tearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
-    g_perf.swap += PerfMs(perf_swap);
+    if (show) {
+        bool vsync = app::Get().vsync;
+        auto perf_swap = PerfClock::now();
+        swap_->Present(vsync ? 1 : 0, !vsync && tearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
+        g_perf.swap += PerfMs(perf_swap);
+    }
 
     presents_++;
     presents_seen_.store(presents_);
     frame_++;
     ReleaseOldTextures();
     ResetFrame();
-    CountFps();
+    if (show) CountFps();
     if (diag::Perf()) LogPerf();
     ApplySettings();
 }

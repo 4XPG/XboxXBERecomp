@@ -23,6 +23,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "app/app.h"
 #include "core/diag.h"
 #include "core/log.h"
 #include "gpu/backend.h"
@@ -417,15 +418,30 @@ private:
                 reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription"))))
             set(GetCurrentThread(), L"render");
         for (;;) {
+            interpolate_ = app::Get().frame_interpolation;
+            if (interpolate_ && shown_.at != Clock::time_point{} && Clock::now() >= next_show_) {
+                Show();
+                continue;
+            }
             Batch* b;
             {
                 std::unique_lock lock(m_);
-                cv_.wait(lock, [&] { return stop_ || !queue_.empty(); });
-                if (queue_.empty()) break;
+                auto ready = [&] { return stop_ || !queue_.empty(); };
+                if (interpolate_ && shown_.at != Clock::time_point{})
+                    cv_.wait_until(lock, next_show_, ready);
+                else
+                    cv_.wait(lock, ready);
+                if (queue_.empty()) {
+                    if (stop_) break;
+                    continue;
+                }
                 b = queue_.front();
                 queue_.pop_front();
             }
-            for (const Cmd& c : b->cmds) Execute(*b, c);
+            for (const Cmd& c : b->cmds) {
+                if (interpolate_) Record(*b, c);
+                Execute(*b, c);
+            }
             uint64_t id = b->id;
             b->cmds.clear();
             b->bytes.clear();
@@ -447,21 +463,29 @@ private:
         const uint8_t* data = b.bytes.data() + c.data;
         switch (c.op) {
             case Op::State: {
-                uint8_t* s = reinterpret_cast<uint8_t*>(&state_);
-                for (const uint8_t* p = data; p < data + c.size;) {
-                    uint32_t head[2];
-                    std::memcpy(head, p, 8);
-                    std::memcpy(s + head[0], p + 8, head[1]);
-                    p += 8 + head[1];
-                }
+                Apply(state_, data, c.size);
                 if (c.vs >= 0) state_.vs = b.vs[size_t(c.vs)];
                 if (c.ps >= 0) state_.ps = b.ps[size_t(c.ps)];
                 break;
             }
-            case Op::Draw: inner_->Draw(state_, c.a, c.b, c.c, c.d ? data : nullptr); break;
+            case Op::Draw:
+                if (interpolate_) RecordDraw(c.a, c.c);
+                inner_->Draw(state_, c.a, c.b, c.c, c.d ? data : nullptr);
+                break;
             case Op::Clear: inner_->Clear(state_, c.a, c.size ? data : nullptr, c.b, c.c, c.f, c.d); break;
             case Op::Copy: inner_->Copy(c.s1, c.s2, c.a, c.b, c.c, c.f, c.g); break;
-            case Op::Present: inner_->Present(c.s1); break;
+            case Op::Present:
+                if (interpolate_) {
+                    KeepFrame(c.s1);
+                } else {
+                    // switched off: what was kept is stale by the time it is switched on again
+                    if (shown_.at != Clock::time_point{} || rec_.open) {
+                        rec_ = shown_ = Frame{};
+                        before_.clear();
+                    }
+                    inner_->Present(c.s1);
+                }
+                break;
             case Op::Sync: inner_->Sync(c.a, 0); break;
             case Op::RecordLate: inner_->RecordLate(c.a); break;
             case Op::Flush: inner_->Flush(); break;
@@ -469,6 +493,197 @@ private:
             case Op::ClearReport: inner_->ClearReport(); break;
             case Op::GetReport: inner_->GetReport(c.a); break;
         }
+    }
+
+    // State deltas onto s, as the title's thread sent them
+    static void Apply(State& s, const uint8_t* data, uint32_t size) {
+        uint8_t* to = reinterpret_cast<uint8_t*>(&s);
+        for (const uint8_t* p = data; p < data + size;) {
+            uint32_t head[2];
+            std::memcpy(head, p, 8);
+            std::memcpy(to + head[0], p + 8, head[1]);
+            p += 8 + head[1];
+        }
+    }
+
+    // Frame interpolation. The title's frames run as they come (every effect on guest memory, reports and
+    // read-backs happens there) and are kept. At the monitor's refresh the newest whole frame is drawn again to
+    // targets of its own: each draw matched to one of the frame before has its transforms (vertex constants, the
+    // fixed function's view, projection and world) moved part way back toward it, by how far the display is
+    // between the two frames' arrivals. The picture runs one title frame behind.
+    struct DrawRec {
+        uint64_t key = 0;
+        int32_t match = -1;  // the frame before's draw this one continues
+        std::array<std::array<float, 4>, 192> vsc{};
+        std::array<std::array<float, 16>, 3> xf{};  // view, projection, world
+    };
+    struct Frame {
+        State start;  // as the frame's first command found it
+        std::vector<Cmd> cmds;
+        std::vector<uint8_t> bytes;
+        std::vector<std::shared_ptr<VertexShader>> vs;
+        std::vector<std::shared_ptr<PixelShader>> ps;
+        std::vector<DrawRec> draws;
+        Surface front;
+        Clock::time_point at{};  // when the title presented it; zero for none
+        bool open = false;
+    };
+    static constexpr uint32_t kXf[3] = {2, 3, 256};  // D3DTS_VIEW, D3DTS_PROJECTION, D3DTS_WORLD
+
+    static uint64_t DrawKey(const State& s, uint32_t prim, uint32_t count) {
+        uint64_t h = 1469598103934665603ull;
+        auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+        mix(s.vs_handle);
+        mix(s.ps ? s.ps->handle : 0);
+        mix(prim);
+        mix(count);
+        mix(s.streams[0].stride);
+        mix(s.rt.format);  // the title turns its frame buffers' memory each frame: not their address
+        mix(s.rt.size);
+        // the render thread's textures are header copies, made anew each frame: the texture is its data
+        for (uint32_t t : s.textures) mix(t ? kernel::R32(t + 4) : 0);
+        return h;
+    }
+
+    // the live command, kept for replays: those that draw, clear or copy, with their data
+    void Record(const Batch& b, const Cmd& c) {
+        if (!rec_.open) {
+            rec_.start = state_;
+            rec_.open = true;
+        }
+        Cmd r = c;
+        const uint8_t* data = b.bytes.data() + c.data;
+        size_t n = 0;
+        switch (c.op) {
+            case Op::State:
+                n = c.size;
+                if (c.vs >= 0) {
+                    r.vs = int32_t(rec_.vs.size());
+                    rec_.vs.push_back(b.vs[size_t(c.vs)]);
+                }
+                if (c.ps >= 0) {
+                    r.ps = int32_t(rec_.ps.size());
+                    rec_.ps.push_back(b.ps[size_t(c.ps)]);
+                }
+                break;
+            case Op::Draw: n = c.d ? size_t(c.c) * 2 : 0; break;
+            case Op::Clear: n = c.size; break;
+            case Op::Copy: break;
+            default: return;
+        }
+        if (n) {
+            r.data = uint32_t(rec_.bytes.size());
+            rec_.bytes.insert(rec_.bytes.end(), data, data + n);
+        }
+        rec_.cmds.push_back(r);
+    }
+
+    // the draw state as the live command list reaches a draw: its key and transforms
+    void RecordDraw(uint32_t prim, uint32_t count) {
+        DrawRec& d = rec_.draws.emplace_back();
+        d.key = DrawKey(state_, prim, count);
+        d.vsc = state_.vsc;
+        for (int i = 0; i < 3; i++) d.xf[i] = state_.transforms[kXf[i]];
+    }
+
+    void KeepFrame(const Surface& front) {
+        rec_.front = front;
+        rec_.at = Clock::now();
+        // each draw continues the frame before's draw of the same key and order among that key
+        std::unordered_map<uint64_t, std::vector<int32_t>> by_key;
+        for (size_t i = 0; i < shown_.draws.size(); i++) by_key[shown_.draws[i].key].push_back(int32_t(i));
+        std::unordered_map<uint64_t, size_t> seen;
+        for (DrawRec& d : rec_.draws) {
+            size_t k = seen[d.key]++;
+            auto it = by_key.find(d.key);
+            d.match = it != by_key.end() && k < it->second.size() ? it->second[k] : -1;
+        }
+        before_ = std::move(shown_.draws);
+        bool first = shown_.at == Clock::time_point{};
+        shown_ = std::move(rec_);
+        rec_ = Frame{};
+        if (first) next_show_ = Clock::now();
+        inner_->EndFrame(front);
+    }
+
+    // a part (row) moved more than half its own size: a camera cut or a new effect, not motion
+    static bool Jumps(const float* a, const float* b) {
+        float d = 0, ma = 0, mb = 0;
+        for (int i = 0; i < 4; i++) {
+            d += (b[i] - a[i]) * (b[i] - a[i]);
+            ma += a[i] * a[i];
+            mb += b[i] * b[i];
+        }
+        return d > 0.25f * std::max(ma, mb) && d > 1e-6f;
+    }
+
+    // s's transforms (this frame's) moved back toward from's by 1 - t; false when most of them jump, a cut
+    static bool Blend(State& s, const DrawRec& from, float t) {
+        int moved = 0, jumped = 0;
+        auto count = [&](const float* a, const float* b) {
+            if (std::memcmp(a, b, 16) == 0) return;
+            moved++;
+            if (Jumps(a, b)) jumped++;
+        };
+        for (size_t i = 0; i < s.vsc.size(); i++) count(from.vsc[i].data(), s.vsc[i].data());
+        for (int x = 0; x < 3; x++)
+            for (int r = 0; r < 4; r++) count(&from.xf[x][r * 4], &s.transforms[kXf[x]][r * 4]);
+        if (!moved || jumped * 2 > moved) return false;
+        auto blend = [&](const float* a, float* b) {
+            if (std::memcmp(a, b, 16) == 0 || Jumps(a, b)) return;
+            for (int i = 0; i < 4; i++) b[i] = a[i] + (b[i] - a[i]) * t;
+        };
+        for (size_t i = 0; i < s.vsc.size(); i++) blend(from.vsc[i].data(), s.vsc[i].data());
+        for (int x = 0; x < 3; x++)
+            for (int r = 0; r < 4; r++) blend(&from.xf[x][r * 4], &s.transforms[kXf[x]][r * 4]);
+        return true;
+    }
+
+    // the newest whole frame drawn again where the display is between it and the frame before, and shown
+    void Show() {
+        using namespace std::chrono;
+        uint32_t console = app::ConsoleRefresh(), monitor = app::MonitorRefresh();
+        auto period = nanoseconds(1000000000ull / (monitor ? monitor : 60));
+        auto now = Clock::now();
+        next_show_ = std::max(next_show_ + period, now);
+        float t = std::clamp(duration<float>(now - shown_.at).count() * float(console), 0.0f, 1.0f);
+        State& s = replay_;
+        s = shown_.start;
+        std::array<std::array<float, 4>, 192> vsc;
+        std::array<std::array<float, 16>, 3> xf;
+        inner_->SetReplay(true);
+        size_t di = 0;
+        for (const Cmd& c : shown_.cmds) {
+            const uint8_t* data = shown_.bytes.data() + c.data;
+            switch (c.op) {
+                case Op::State:
+                    Apply(s, data, c.size);
+                    if (c.vs >= 0) s.vs = shown_.vs[size_t(c.vs)];
+                    if (c.ps >= 0) s.ps = shown_.ps[size_t(c.ps)];
+                    break;
+                case Op::Draw: {
+                    const DrawRec& d = shown_.draws[di++];
+                    s.simple[kMCountEnable >> 2] = 0;
+                    const uint8_t* indices = c.d ? data : nullptr;
+                    if (d.match >= 0 && t < 1.0f) {
+                        vsc = s.vsc;
+                        for (int i = 0; i < 3; i++) xf[i] = s.transforms[kXf[i]];
+                        Blend(s, before_[size_t(d.match)], t);
+                        inner_->Draw(s, c.a, c.b, c.c, indices);
+                        s.vsc = vsc;
+                        for (int i = 0; i < 3; i++) s.transforms[kXf[i]] = xf[i];
+                    } else {
+                        inner_->Draw(s, c.a, c.b, c.c, indices);
+                    }
+                    break;
+                }
+                case Op::Clear: inner_->Clear(s, c.a, c.size ? data : nullptr, c.b, c.c, c.f, c.d); break;
+                case Op::Copy: inner_->Copy(c.s1, c.s2, c.a, c.b, c.c, c.f, c.g); break;
+                default: break;
+            }
+        }
+        inner_->ShowReplay(shown_.front);
+        inner_->SetReplay(false);
     }
 
     std::unique_ptr<Backend> inner_;
@@ -501,6 +716,11 @@ private:
 
     // the render thread
     State state_;
+    bool interpolate_ = false;
+    Frame rec_, shown_;            // the title's frame being run; the newest whole one, which replays draw
+    std::vector<DrawRec> before_;  // the frame before shown_'s draws, what they move from
+    State replay_;
+    Clock::time_point next_show_{};
 
     std::mutex m_;
     std::condition_variable cv_, done_cv_;

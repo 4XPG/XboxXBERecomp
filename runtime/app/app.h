@@ -23,6 +23,9 @@ struct Settings {
     uint32_t render_percent = 100;   // of the output height
     uint32_t fps_cap = kFpsCapConsole;  // 0 unlimited, kFpsCapRefresh the monitor's refresh rate, else frames a second
     bool vsync = true;
+    // frames drawn between the title's at the monitor's refresh, its draws' transforms moved part way from the last
+    // frame's: smooth motion above the console's rate, one title frame behind
+    bool frame_interpolation = false;
     uint32_t aniso = 0;              // 0 as the game asks
     bool custom_textures = true;     // images in textures\replacement\ beside the exe replace the game's
     bool dump_textures = false;      // each texture once into textures\dumps\ beside the exe
@@ -111,5 +114,7 @@ void Pace();
 // consoles alone, whose default display mode is 50 Hz. A title can ask for another in its present parameters.
 uint32_t ConsoleRefresh();
 void SetConsoleRefresh(uint32_t hz);
+// the game window's monitor's refresh rate as Pace last read it, any thread; 0 when unknown
+uint32_t MonitorRefresh();
 
 }  // namespace app

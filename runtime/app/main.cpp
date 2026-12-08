@@ -258,14 +258,17 @@ uint32_t RefreshRate() {
 
 namespace {
 std::atomic<uint32_t> g_console_refresh{60};
+std::atomic<uint32_t> g_monitor_refresh{0};
 }  // namespace
 
 uint32_t ConsoleRefresh() { return g_console_refresh.load(std::memory_order_relaxed); }
+uint32_t MonitorRefresh() { return g_monitor_refresh.load(std::memory_order_relaxed); }
 void SetConsoleRefresh(uint32_t hz) { g_console_refresh.store(hz, std::memory_order_relaxed); }
 
 void Pace() {
     using clock = std::chrono::steady_clock;
     static clock::time_point next = clock::now();
+    g_monitor_refresh.store(RefreshRate(), std::memory_order_relaxed);
     uint32_t cap = Get().fps_cap;
     if (cap == kFpsCapRefresh) cap = RefreshRate();
     if (cap == kFpsCapConsole) cap = ConsoleRefresh();
