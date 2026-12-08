@@ -576,6 +576,7 @@ private:
                          GuestExtent size, DrawConstants& c);
     void FillTextureConstants(const State& s, const DrawShaders& sh, const DrawTextures& stages, DrawConstants& c);
     void FillTexelConstants(int i, const TextureDesc& d, const DrawTextures& stages, DrawConstants& c);
+    bool PullSpriteUvs(const State& s, Assembled& a, const DrawTextures& stages);
     void CaptureDraw(const State& s, uint32_t prim, uint32_t count, const PsoKey& k, const DrawConstants& c,
                      const DrawTextures& stages);
     void CaptureTextures(const State& s, const DrawTextures& stages);
@@ -2475,6 +2476,7 @@ void D3D12Backend::UploadConstants(const State& s, const DrawShaders& sh, const 
     FillCombinerConstants(s, c);
     if (ext_) ext_->Constants(reinterpret_cast<float(*)[4]>(vsc), c.ext, bound_rt_, k.blend ? k.src : 1);
     FillDepthConstants(s, sh, k, c);
+    c.zparams[3] = TargetScale();  // PixelHlsl: host pixels per console pixel, for a 2D sprite's tap shift
     FillTextureConstants(s, sh, stages, c);
     if (sh.fixed_transform) {
         FillTransformConstants(s, size, c);
@@ -2862,6 +2864,142 @@ State SpriteStageZero(const State& s) {
     return moved;
 }
 
+// Inset a pretransformed sprite draw's UVs half a texel toward each triangle's centroid, on the CPU, for
+// every stage the pixel shader's spriteuv would pull. A tap on a quad edge then lands on the edge texel's
+// centre instead of blending the texel outside the cell, on all four edges, with the interior's bilinear
+// untouched. Returns false when nothing was pulled, and the pixel shader pull applies instead.
+bool D3D12Backend::PullSpriteUvs(const State& s, Assembled& a, const DrawTextures& stages) {
+    if (!a.pretransformed || a.topology != Topology::Triangles || !a.buffer_count) return false;
+    struct Stage {
+        int reg, slot;
+        float hx, hy;
+    };
+    Stage pull[4];
+    int npull = 0;
+    for (int i = 0; i < 4; i++) {
+        // stage 0 only: later stages carry the title's own animated multipliers (a scrolled alpha
+        // window fading a shadow), which an inset would pull back into view
+        if (i) continue;
+        const TexInfo& t = stages.info[i];
+        if (t.kind != kTex2D || t.shadow || (t.flags & (kTexTarget | kTexWide))) continue;
+        if (!s.textures[i]) continue;
+        TextureDesc d;
+        if (!Describe(s.textures[i], d) || !d.width || !d.height) continue;
+        const int reg = 9 + i;  // fixed-function texcoord registers (FvfInputs)
+        if (!(a.regs & (1u << reg))) continue;
+        const VertexElement& el = a.elements[reg];
+        if (el.format != DXGI_FORMAT_R32G32_FLOAT && el.format != DXGI_FORMAT_R32G32B32_FLOAT &&
+            el.format != DXGI_FORMAT_R32G32B32A32_FLOAT)
+            continue;
+        pull[npull++] = {reg, el.buffer, 0.5f / d.width, 0.5f / d.height};
+    }
+    if (!npull) return false;
+    // the submitted vertex sequence as buffer-local indices
+    std::vector<uint32_t> seq;
+    if (a.index_src) {
+        seq.reserve(a.index_count);
+        for (uint32_t k = 0; k < a.index_count; k++) {
+            uint32_t idx;
+            if (a.index16) {
+                uint16_t v;
+                std::memcpy(&v, static_cast<const uint8_t*>(a.index_src) + size_t(k) * 2, 2);
+                idx = v;
+            } else {
+                std::memcpy(&idx, static_cast<const uint8_t*>(a.index_src) + size_t(k) * 4, 4);
+            }
+            seq.push_back(uint32_t(int64_t(idx) + a.base_vertex));
+        }
+    } else {
+        seq.resize(a.draw_count);
+        for (uint32_t k = 0; k < a.draw_count; k++) seq[k] = k;
+    }
+    if (seq.size() < 3) return false;
+    uint32_t maxv = 0;
+    for (uint32_t v : seq) maxv = std::max(maxv, v);
+    // every pulled stream must be writable: copies of guest-memory buffers land in gathered
+    bool copied[16] = {};
+    for (int i = 0; i < npull; i++) {
+        const int slot = pull[i].slot;
+        if (slot >= int(a.buffer_count) || copied[slot]) continue;
+        VertexBuffer& vb = a.buffers[slot];
+        if (!vb.src || !vb.stride || maxv >= vb.bytes / vb.stride) return false;
+        bool writable = !a.vertices.empty() && vb.src == reinterpret_cast<const uint8_t*>(a.vertices.data());
+        if (!writable && !a.gathered[slot].empty() && vb.src == a.gathered[slot].data()) writable = true;
+        if (!writable) {
+            a.gathered[slot].assign(vb.src, vb.src + vb.bytes);
+            vb.src = a.gathered[slot].data();
+        }
+        copied[slot] = true;
+    }
+    auto uv_at = [&](const Stage& st, uint32_t v, float uv[2]) {
+        const VertexBuffer& vb = a.buffers[st.slot];
+        const VertexElement& el = a.elements[st.reg];
+        std::memcpy(uv, vb.src + size_t(v) * vb.stride + el.offset, 2 * sizeof(float));
+    };
+    auto put_uv = [&](const Stage& st, uint32_t v, const float uv[2]) {
+        const VertexBuffer& vb = a.buffers[st.slot];
+        const VertexElement& el = a.elements[st.reg];
+        std::memcpy(const_cast<uint8_t*>(vb.src) + size_t(v) * vb.stride + el.offset, uv, 2 * sizeof(float));
+    };
+    bool any = false;
+    for (int i = 0; i < npull; i++) {
+        const Stage& st = pull[i];
+        std::vector<float> acc(size_t(maxv + 1) * 2, 0.0f);
+        std::vector<uint32_t> cnt(maxv + 1, 0);
+        auto tri = [&](uint32_t ia, uint32_t ib, uint32_t ic) {
+            if (ia == ib || ib == ic || ia == ic) return;
+            float u[3][2];
+            uv_at(st, ia, u[0]);
+            uv_at(st, ib, u[1]);
+            uv_at(st, ic, u[2]);
+            float cross = (u[1][0] - u[0][0]) * (u[2][1] - u[0][1]) - (u[2][0] - u[0][0]) * (u[1][1] - u[0][1]);
+            if (cross == 0.0f) return;
+            // stretched gradients are not cell sprites: their edges are the gradient itself, and an
+            // inset only moves the sample the title's own fades rely on staying put
+            {
+                const VertexElement& pe = a.elements[0];
+                float p[3][2];
+                for (int c = 0; c < 3; c++) {
+                    const uint32_t ids3[3] = {ia, ib, ic};
+                    std::memcpy(p[c], a.buffers[pe.buffer].src + size_t(ids3[c]) * a.buffers[pe.buffer].stride +
+                                          pe.offset,
+                                sizeof(p[c]));
+                }
+                const float sx = std::max({p[0][0], p[1][0], p[2][0]}) - std::min({p[0][0], p[1][0], p[2][0]});
+                const float sy = std::max({p[0][1], p[1][1], p[2][1]}) - std::min({p[0][1], p[1][1], p[2][1]});
+                const float gu = sx > 0 ? (std::max({u[0][0], u[1][0], u[2][0]}) - std::min({u[0][0], u[1][0], u[2][0]})) * (0.5f / st.hx) / sx : 0.0f;
+                const float gv = sy > 0 ? (std::max({u[0][1], u[1][1], u[2][1]}) - std::min({u[0][1], u[1][1], u[2][1]})) * (0.5f / st.hy) / sy : 0.0f;
+                if (gu < 0.25f || gu > 4.0f || gv < 0.25f || gv > 4.0f) return;
+            }
+            const uint32_t ids[3] = {ia, ib, ic};
+            for (int c = 0; c < 3; c++) {
+                for (int k = 0; k < 2; k++) {
+                    const float cen = (u[0][k] + u[1][k] + u[2][k]) / 3.0f;
+                    const float half = k ? st.hy : st.hx;
+                    acc[size_t(ids[c]) * 2 + k] += std::clamp(cen - u[c][k], -half, half);
+                }
+                cnt[ids[c]]++;
+            }
+            any = true;
+        };
+        if (a.strip) {
+            for (size_t k = 0; k + 2 < seq.size(); k++) tri(seq[k], seq[k + 1], seq[k + 2]);
+        } else {
+            for (size_t k = 0; k + 2 < seq.size(); k += 3) tri(seq[k], seq[k + 1], seq[k + 2]);
+        }
+        if (!any) continue;
+        for (uint32_t v = 0; v <= maxv; v++) {
+            if (!cnt[v]) continue;
+            float uv[2];
+            uv_at(st, v, uv);
+            uv[0] += acc[size_t(v) * 2] / cnt[v];
+            uv[1] += acc[size_t(v) * 2 + 1] / cnt[v];
+            put_uv(st, v, uv);
+        }
+    }
+    return any;
+}
+
 void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) {
     if (SpriteOnStage3(s, prim)) {
         Draw(SpriteStageZero(s), prim, start, count, indices);
@@ -2896,8 +3034,21 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
             td.data == mem::VirtualFromPhysical(s.rt.data))
             return;
     }
+    // the CPU inset owns single-stage sprites; a dual-stage draw (an animated multiplier window on
+    // stage 1) samples exactly as written, with no pull on either stage
+    int eligible = 0, eligible_stage = -1;
+    for (int i = 0; i < 4; i++) {
+        const TexInfo& t = stages.info[i];
+        if (t.kind == kTex2D && !t.shadow && !(t.flags & (kTexTarget | kTexWide)) && s.textures[i]) {
+            eligible++;
+            eligible_stage = i;
+        }
+    }
+    bool pulled = eligible == 1 && eligible_stage == 0 && PullSpriteUvs(s, a, stages);
     PixelKey pk = MakePixelKey(s, stages.info);
     pk.quad = sh.quad;
+    pk.sprite_uv = a.pretransformed && eligible <= 1 ? 1 : 0;
+    pk.sprite_uv0 = pulled ? 0 : 1;
     sh.pkey = Hash(&pk, sizeof(pk));
     EnsurePixelShader(pk, sh);
     if (!sh.vs_code || !sh.ps_code) return;
