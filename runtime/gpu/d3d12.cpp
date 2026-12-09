@@ -499,6 +499,7 @@ private:
         uint64_t fence = 0;
         std::vector<ComPtr<ID3D12Resource>> garbage;
         uint32_t srv = 0;
+        uint64_t resets = 0;  // its uploads were let go this many times
     };
     struct Alloc {
         ID3D12Resource* res;
@@ -594,7 +595,22 @@ private:
     void SetBlendFactorStencilRef(const State& s);
     void UpdateTargetUsed(uint32_t data);
     void DrawGeometry(const Assembled& a);
-    void UploadVertexBuffers(const Assembled& a);
+    void UploadVertexBuffers(const Assembled& a, D3D12_VERTEX_BUFFER_VIEW* vbv);
+    // Frame interpolation: a title draw's geometry as it was uploaded, by the draw's place in its frame. The render
+    // thread reads vertex buffers when it reaches a draw, and a replay comes a frame later, after the title has
+    // filled its dynamic buffers again for the next frame; a replay draws what its title frame drew. The uploads
+    // stay in their frame's ring slot until the slot comes round again, two title frames on.
+    struct KeptDraw {
+        bool valid = false;
+        uint32_t slot = 0;
+        uint64_t resets = 0;
+        uint32_t buffers = 0;
+        D3D12_VERTEX_BUFFER_VIEW vbv[16];
+        D3D12_INDEX_BUFFER_VIEW ibv{};
+    };
+    std::vector<KeptDraw> kept_, kept_next_;  // the replayed frame's draws, the frame the title is drawing
+    uint32_t live_draws_ = 0, replay_draws_ = 0, draw_at_ = 0;
+    const KeptDraw* Kept(const Assembled& a) const;
     // visibility tests
     bool EnsureQueries();
     uint32_t BeginCountedDraw(const State& s);
@@ -1012,6 +1028,7 @@ void D3D12Backend::Submit(bool wait) {
         f.alloc->Reset();
         f.garbage.clear();
         f.used = 0;
+        f.resets++;
         f.srv = 0;
         view_sets_.clear();
         cl_->Reset(f.alloc.Get(), nullptr);
@@ -2773,27 +2790,59 @@ D3D_PRIMITIVE_TOPOLOGY PrimitiveTopology(const Assembled& a) {
     return a.strip ? D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP : D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 }
 
-void D3D12Backend::UploadVertexBuffers(const Assembled& a) {
-    D3D12_VERTEX_BUFFER_VIEW vbv[16];
+void D3D12Backend::UploadVertexBuffers(const Assembled& a, D3D12_VERTEX_BUFFER_VIEW* vbv) {
     for (uint32_t i = 0; i < a.buffer_count; i++) {
         const VertexBuffer& b = a.buffers[i];
         Alloc vb = Upload(b.bytes, 16);
         std::memcpy(vb.cpu, b.src, b.bytes);
         vbv[i] = {vb.gpu, b.bytes, b.stride};
     }
-    cl_->IASetVertexBuffers(0, a.buffer_count, vbv);
+}
+
+// the replayed draw's geometry as its title frame uploaded it, when that is still there and laid out alike
+const D3D12Backend::KeptDraw* D3D12Backend::Kept(const Assembled& a) const {
+    if (draw_at_ >= kept_.size()) return nullptr;
+    const KeptDraw& k = kept_[draw_at_];
+    if (!k.valid || frames_[k.slot].resets != k.resets || k.buffers != a.buffer_count) return nullptr;
+    for (uint32_t i = 0; i < a.buffer_count; i++)
+        if (k.vbv[i].SizeInBytes != a.buffers[i].bytes || k.vbv[i].StrideInBytes != a.buffers[i].stride) return nullptr;
+    uint32_t ibytes = a.index_count * (a.index16 ? 2 : 4);
+    if (k.ibv.SizeInBytes != ibytes || (ibytes && k.ibv.Format != (a.index16 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT)))
+        return nullptr;
+    return &k;
 }
 
 void D3D12Backend::DrawGeometry(const Assembled& a) {
-    UploadVertexBuffers(a);
+    D3D12_VERTEX_BUFFER_VIEW vbv[16];
+    D3D12_INDEX_BUFFER_VIEW ibv{};
+    const KeptDraw* k = replay_ ? Kept(a) : nullptr;
+    if (k) {
+        std::copy(k->vbv, k->vbv + a.buffer_count, vbv);
+        ibv = k->ibv;
+    } else {
+        UploadVertexBuffers(a, vbv);
+        if (a.index_count) {
+            uint32_t ibytes = a.index_count * (a.index16 ? 2 : 4);
+            Alloc ib = Upload(ibytes, 4);
+            std::memcpy(ib.cpu, a.index_src, ibytes);
+            ibv = {ib.gpu, ibytes, a.index16 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT};
+        }
+        if (!replay_ && app::Get().frame_interpolation) {
+            if (kept_next_.size() <= draw_at_) kept_next_.resize(draw_at_ + 1);
+            KeptDraw& kd = kept_next_[draw_at_];
+            kd.valid = true;
+            kd.slot = uint32_t(frame_ % kFrames);
+            kd.resets = CurrentFrame().resets;
+            kd.buffers = a.buffer_count;
+            std::copy(vbv, vbv + a.buffer_count, kd.vbv);
+            kd.ibv = ibv;
+        }
+    }
+    cl_->IASetVertexBuffers(0, a.buffer_count, vbv);
     D3D_PRIMITIVE_TOPOLOGY topology = PrimitiveTopology(a);
     if (topology != binds_.topology) cl_->IASetPrimitiveTopology(topology);
     binds_.topology = topology;
     if (a.index_count) {
-        uint32_t ibytes = a.index_count * (a.index16 ? 2 : 4);
-        Alloc ib = Upload(ibytes, 4);
-        std::memcpy(ib.cpu, a.index_src, ibytes);
-        D3D12_INDEX_BUFFER_VIEW ibv{ib.gpu, ibytes, a.index16 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT};
         cl_->IASetIndexBuffer(&ibv);
         cl_->DrawIndexedInstanced(a.index_count, 1, 0, a.base_vertex, 0);
     } else {
@@ -3051,6 +3100,7 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         Draw(SpriteStageZero(s), prim, start, count, indices);
         return;
     }
+    draw_at_ = replay_ ? replay_draws_++ : live_draws_++;
     PerfScope perf_draw{g_perf.draw};
     g_perf.draws++;
     if (cap_) CapStep(s.rt);
@@ -3565,6 +3615,7 @@ void D3D12Backend::ResetFrame() {
     f.alloc->Reset();
     f.garbage.clear();
     f.used = 0;
+    f.resets++;
     f.srv = 0;
     cl_->Reset(f.alloc.Get(), nullptr);
     Begin();
@@ -3622,6 +3673,7 @@ void D3D12Backend::SetReplay(bool on) {
     replay_ = on;
     if (on) {
         replay_pass_++;
+        replay_draws_ = 0;
         replay_partial_ = false;
         replay_cap_ = cap_;
         cap_ = nullptr;
@@ -3717,7 +3769,12 @@ void D3D12Backend::PresentFrame(const Surface& front, bool show) {
 
     presents_++;
     presents_seen_.store(presents_);
-    if (!show) std::swap(inputs_, inputs_next_);  // the frame's reads, for its replays
+    if (!show) {  // the frame's reads and geometry, for its replays
+        std::swap(inputs_, inputs_next_);
+        std::swap(kept_, kept_next_);
+    }
+    kept_next_.clear();
+    live_draws_ = 0;
     frame_++;
     ReleaseOldTextures();
     ResetFrame();

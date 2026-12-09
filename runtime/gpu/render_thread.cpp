@@ -51,6 +51,7 @@ struct Cmd {
     uint32_t a = 0, b = 0, c = 0, d = 0;
     float f = 0, g = 0;
     uint32_t data = 0, size = 0;  // bytes in Batch::bytes
+    uint32_t e = 0;               // a draw's indices where the title keeps them
     int32_t vs = -1, ps = -1;     // index in Batch::vs / ps: the shader changed
     Surface s1, s2;
 };
@@ -127,6 +128,7 @@ public:
         if (indices) {
             c.d = 1;
             c.data = Put(indices, size_t(count) * 2);
+            c.e = uint32_t(indices - static_cast<const uint8_t*>(kernel::HostPtr(0)));
         }
         cur_->cmds.push_back(c);
         for (uint32_t tex : s.textures) Use(tex);
@@ -419,24 +421,27 @@ private:
             set(GetCurrentThread(), L"render");
         for (;;) {
             interpolate_ = app::Get().frame_interpolation;
-            if (interpolate_ && shown_.at != Clock::time_point{} && Clock::now() >= next_show_) {
-                Show();
-                continue;
-            }
-            Batch* b;
+            bool showing = interpolate_ && shown_.at != Clock::time_point{};
+            // The title's commands go first, replays fill the time between them. A replay that takes longer than a
+            // refresh would otherwise be due again as it ends, and the title, waiting on its frame, would never run.
+            Batch* b = nullptr;
             {
                 std::unique_lock lock(m_);
                 auto ready = [&] { return stop_ || !queue_.empty(); };
-                if (interpolate_ && shown_.at != Clock::time_point{})
+                if (showing)
                     cv_.wait_until(lock, next_show_, ready);
                 else
                     cv_.wait(lock, ready);
-                if (queue_.empty()) {
-                    if (stop_) break;
-                    continue;
+                if (!queue_.empty()) {
+                    b = queue_.front();
+                    queue_.pop_front();
+                } else if (stop_) {
+                    break;
                 }
-                b = queue_.front();
-                queue_.pop_front();
+            }
+            if (!b) {
+                if (showing && Clock::now() >= next_show_) Show();
+                continue;
             }
             for (const Cmd& c : b->cmds) {
                 if (interpolate_) Record(*b, c);
@@ -469,7 +474,7 @@ private:
                 break;
             }
             case Op::Draw:
-                if (interpolate_) RecordDraw(c.a, c.c);
+                if (interpolate_) RecordDraw(c);
                 inner_->Draw(state_, c.a, c.b, c.c, c.d ? data : nullptr);
                 break;
             case Op::Clear: inner_->Clear(state_, c.a, c.size ? data : nullptr, c.b, c.c, c.f, c.d); break;
@@ -514,6 +519,8 @@ private:
     struct DrawRec {
         uint64_t key = 0;
         uint64_t loose = 0;  // the key without textures and count: an animated texture, a level of detail
+        uint64_t ident = 0;  // the key with the vertex and index data it reads: this part of this mesh
+        bool prog = false;   // a vertex program: it reads its constants, the fixed function its transforms
         int32_t match = -1;  // the frame before's draw this one continues
         std::array<std::array<float, 4>, 192> vsc{};
         std::array<std::array<float, 16>, 3> xf{};  // view, projection, world
@@ -590,11 +597,19 @@ private:
     }
 
     // the draw state as the live command list reaches a draw: its key and transforms
-    void RecordDraw(uint32_t prim, uint32_t count) {
+    void RecordDraw(const Cmd& c) {
         if (state_.rt.data) drawn_.insert(state_.rt.data & kPhysMask);
         DrawRec& d = rec_.draws.emplace_back();
-        d.key = DrawKey(state_, prim, count);
-        d.loose = LooseKey(state_, prim);
+        d.key = DrawKey(state_, c.a, c.c);
+        d.loose = LooseKey(state_, c.a);
+        uint64_t h = d.key;
+        auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+        for (const auto& st : state_.streams) mix(st.vb ? kernel::R32(st.vb + 4) : 0);  // headers are copies
+        mix(c.b);
+        mix(c.e);
+        mix(state_.base_vertex);
+        d.ident = h;
+        d.prog = (state_.vs_handle & 1) && state_.vs && !state_.vs->program.empty();
         d.vsc = state_.vsc;
         for (int i = 0; i < 3; i++) d.xf[i] = state_.transforms[kXf[i]];
     }
@@ -613,43 +628,67 @@ private:
 
     // a draw's row: one vertex constant, or a row of the view, projection or world
     static constexpr size_t kRows = 192 + 12;
+    // the rows a draw reads: a program its constants, the fixed function its view, projection and world. The others
+    // are whatever an earlier draw left, and must not decide a pair.
+    static size_t FirstRow(const DrawRec& d) { return d.prog ? 0 : 192; }
+    static size_t EndRow(const DrawRec& d) { return d.prog ? 192 : kRows; }
     static const float* Row(const DrawRec& d, size_t r) {
         return r < 192 ? d.vsc[r].data() : &d.xf[(r - 192) / 4][(r - 192) % 4 * 4];
     }
 
-    // Each of rec_'s draws continues one of shown_'s. First the draw of the same key and order among that key, the
-    // title drawing its frame the same way each time. Draws left over (a texture that animates, a level of detail
-    // that changed, a draw that traded its texture with another: the sea and a hidden copy of itself, every 10
-    // frames) then continue the nearest of those left of the same loose key. A pair whose transforms jump, which
-    // would not be blended, is not made.
+    // Each of rec_'s draws continues one of shown_'s, in three rounds over the draws not paired yet:
+    // - the same draw: its key and the vertex and index data it reads, a part of a mesh drawn again;
+    // - the same key: what the title copies anew each frame (sprites, particles), whose memory moves;
+    // - the same loose key: a texture that animates, a level of detail that changed, a draw that traded its texture
+    //   with another (the sea and a hidden copy of itself, every 10 frames).
+    // Within a round the nearest transforms pair first, so copies of one mesh (an aircraft's two flames, the puffs of
+    // a trail) continue themselves when one comes or goes, not their neighbours in the frame's order. A pair whose
+    // transforms jump, which would not be blended, is not made.
     void Match() {
         std::vector<char> taken(shown_.draws.size());
-        std::unordered_map<uint64_t, std::vector<int32_t>> by_key;
-        for (size_t i = 0; i < shown_.draws.size(); i++) by_key[shown_.draws[i].key].push_back(int32_t(i));
-        std::unordered_map<uint64_t, size_t> seen;
-        for (DrawRec& d : rec_.draws) {
-            size_t k = seen[d.key]++;
-            auto it = by_key.find(d.key);
-            if (it == by_key.end() || k >= it->second.size()) continue;
-            int32_t f = it->second[k];
-            if (!Continues(shown_.draws[size_t(f)], d)) continue;
-            d.match = f;
-            taken[size_t(f)] = 1;
+        Round(&DrawRec::ident, taken);
+        Round(&DrawRec::key, taken);
+        Round(&DrawRec::loose, taken);
+    }
+
+    // the draws not paired yet, grouped by one of their keys, paired within each group
+    void Round(uint64_t DrawRec::*by, std::vector<char>& taken) {
+        for (auto& [k, g] : groups_) {
+            g.first.clear();
+            g.second.clear();
         }
-        std::unordered_map<uint64_t, std::pair<std::vector<int32_t>, std::vector<int32_t>>> groups;
         for (size_t i = 0; i < shown_.draws.size(); i++)
-            if (!taken[i]) groups[shown_.draws[i].loose].first.push_back(int32_t(i));
+            if (!taken[i]) groups_[shown_.draws[i].*by].first.push_back(int32_t(i));
         for (size_t i = 0; i < rec_.draws.size(); i++)
-            if (rec_.draws[i].match < 0) groups[rec_.draws[i].loose].second.push_back(int32_t(i));
-        for (auto& [k, g] : groups) Pair(g.first, g.second, taken);
+            if (rec_.draws[i].match < 0) groups_[rec_.draws[i].*by].second.push_back(int32_t(i));
+        for (auto& [k, g] : groups_) Pair(g.first, g.second, taken);
+        if (groups_.size() > 4096) groups_.clear();  // keys come and go with the scene
     }
 
     // to's draws continue from's, nearest first
     void Pair(const std::vector<int32_t>& from, const std::vector<int32_t>& to, std::vector<char>& taken) {
         if (from.empty() || to.empty()) return;
+        if (from.size() == 1 && to.size() == 1) {
+            DrawRec& next = rec_.draws[size_t(to[0])];
+            if (Continues(shown_.draws[size_t(from[0])], next)) {
+                next.match = from[0];
+                taken[size_t(from[0])] = 1;
+            }
+            return;
+        }
+        // Weighing every pair costs the product of the counts: a crowd (the puffs of many trails) pairs in its order.
+        if (from.size() * to.size() > kNearest) {
+            for (size_t i = 0, j = 0; i < to.size() && j < from.size(); i++) {
+                DrawRec& next = rec_.draws[size_t(to[i])];
+                if (!Continues(shown_.draws[size_t(from[j])], next)) continue;
+                next.match = from[j];
+                taken[size_t(from[j++])] = 1;
+            }
+            return;
+        }
         const DrawRec& first = shown_.draws[size_t(from[0])];
         rows_.clear();
-        for (size_t r = 0; r < kRows; r++) {
+        for (size_t r = FirstRow(first); r < EndRow(first); r++) {
             const float* a = Row(first, r);
             auto differs = [&](const DrawRec& d) { return std::memcmp(Row(d, r), a, 16) != 0; };
             bool varies = false;
@@ -657,13 +696,29 @@ private:
             for (int32_t i : to) varies = varies || differs(rec_.draws[size_t(i)]);
             if (varies) rows_.push_back(r);
         }
+        // As many draws as before: they moved together by about their mean's move (the parts of one aircraft), which
+        // comes out before comparing, so they pair by where they are in the group, not by how near they came. Two
+        // flames 1.4 apart on an aircraft that moves 2 a frame are each nearer the other's last place.
+        shift_.assign(rows_.size() * 4, 0.0f);
+        if (from.size() == to.size()) {
+            for (size_t k = 0; k < rows_.size(); k++)
+                for (int i = 0; i < 4; i++) {
+                    double m = 0;
+                    for (int32_t t : to) m += Row(rec_.draws[size_t(t)], rows_[k])[i];
+                    for (int32_t f : from) m -= Row(shown_.draws[size_t(f)], rows_[k])[i];
+                    shift_[k * 4 + size_t(i)] = float(m / double(to.size()));
+                }
+        }
         pairs_.clear();
         for (int32_t t : to)
             for (int32_t f : from) {
                 float d = 0;
-                for (size_t r : rows_) {
-                    const float *x = Row(rec_.draws[size_t(t)], r), *y = Row(shown_.draws[size_t(f)], r);
-                    for (int i = 0; i < 4; i++) d += (x[i] - y[i]) * (x[i] - y[i]);
+                for (size_t k = 0; k < rows_.size(); k++) {
+                    const float *x = Row(rec_.draws[size_t(t)], rows_[k]), *y = Row(shown_.draws[size_t(f)], rows_[k]);
+                    for (int i = 0; i < 4; i++) {
+                        float v = x[i] - y[i] - shift_[k * 4 + size_t(i)];
+                        d += v * v;
+                    }
                 }
                 pairs_.push_back({d, {t, f}});
             }
@@ -679,8 +734,9 @@ private:
 
     // from's transforms move on to to's: most of the rows that changed did not jump
     static bool Continues(const DrawRec& from, const DrawRec& to) {
+        if (from.prog != to.prog) return false;
         int moved = 0, jumped = 0;
-        for (size_t r = 0; r < kRows; r++) {
+        for (size_t r = FirstRow(to); r < EndRow(to); r++) {
             const float *a = Row(from, r), *b = Row(to, r);
             if (std::memcmp(a, b, 16) == 0) continue;
             moved++;
@@ -701,24 +757,28 @@ private:
     }
 
     // s's transforms (this frame's) moved back toward from's by 1 - t; false when most of them jump, a cut
-    static bool Blend(State& s, const DrawRec& from, float t) {
+    static bool Blend(State& s, bool prog, const DrawRec& from, float t) {
         int moved = 0, jumped = 0;
         auto count = [&](const float* a, const float* b) {
             if (std::memcmp(a, b, 16) == 0) return;
             moved++;
             if (Jumps(a, b)) jumped++;
         };
-        for (size_t i = 0; i < s.vsc.size(); i++) count(from.vsc[i].data(), s.vsc[i].data());
-        for (int x = 0; x < 3; x++)
-            for (int r = 0; r < 4; r++) count(&from.xf[x][r * 4], &s.transforms[kXf[x]][r * 4]);
+        if (prog)
+            for (size_t i = 0; i < s.vsc.size(); i++) count(from.vsc[i].data(), s.vsc[i].data());
+        else
+            for (int x = 0; x < 3; x++)
+                for (int r = 0; r < 4; r++) count(&from.xf[x][r * 4], &s.transforms[kXf[x]][r * 4]);
         if (!moved || jumped * 2 > moved) return false;
         auto blend = [&](const float* a, float* b) {
             if (std::memcmp(a, b, 16) == 0 || Jumps(a, b)) return;
             for (int i = 0; i < 4; i++) b[i] = a[i] + (b[i] - a[i]) * t;
         };
-        for (size_t i = 0; i < s.vsc.size(); i++) blend(from.vsc[i].data(), s.vsc[i].data());
-        for (int x = 0; x < 3; x++)
-            for (int r = 0; r < 4; r++) blend(&from.xf[x][r * 4], &s.transforms[kXf[x]][r * 4]);
+        if (prog)
+            for (size_t i = 0; i < s.vsc.size(); i++) blend(from.vsc[i].data(), s.vsc[i].data());
+        else
+            for (int x = 0; x < 3; x++)
+                for (int r = 0; r < 4; r++) blend(&from.xf[x][r * 4], &s.transforms[kXf[x]][r * 4]);
         return true;
     }
 
@@ -751,7 +811,7 @@ private:
                     if (d.match >= 0 && t < 1.0f) {
                         vsc = s.vsc;
                         for (int i = 0; i < 3; i++) xf[i] = s.transforms[kXf[i]];
-                        Blend(s, before_[size_t(d.match)], t);
+                        Blend(s, d.prog, before_[size_t(d.match)], t);
                         inner_->Draw(s, c.a, c.b, c.c, indices);
                         s.vsc = vsc;
                         for (int i = 0; i < 3; i++) s.transforms[kXf[i]] = xf[i];
@@ -804,8 +864,11 @@ private:
     std::vector<DrawRec> before_;  // the frame before shown_'s draws, what they move from
     State replay_;
     Clock::time_point next_show_{};
+    std::unordered_map<uint64_t, std::pair<std::vector<int32_t>, std::vector<int32_t>>> groups_;  // Round's
     std::vector<size_t> rows_;  // Pair's
+    std::vector<float> shift_;
     std::vector<std::pair<float, std::pair<int32_t, int32_t>>> pairs_;
+    static constexpr size_t kNearest = 4096;  // the most pairs Pair weighs in a group
     std::unordered_set<uint32_t> drawn_;  // the targets the title has drawn, by physical address
     static constexpr uint32_t kPhysMask = 0x1FFFFFFF;
     static constexpr uint64_t kDrawnTexture = ~0ull;
