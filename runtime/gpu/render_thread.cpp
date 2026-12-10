@@ -924,7 +924,8 @@ private:
         st.show_ms_max = std::max(st.show_ms_max, ms);
         if (trace::Recording()) {
             trace::Mark(-1);
-            trace::Emit(trace::kShow, &t, sizeof(t));
+            uint64_t ns = Ns(trace_t0_);
+            trace::Emit(trace::kShow, {{&t, 4}, {&ns, 8}});
         }
     }
 
@@ -1149,7 +1150,8 @@ private:
 public:
     // playback: the trace's records in order, on this thread; shows at the recorded t, or at each of ts after each
     // title frame
-    int Play(trace::Reader& rd, FrameSink& sink, int interp, const std::vector<float>& ts, bool sync, bool& stop) {
+    int Play(trace::Reader& rd, FrameSink& sink, int interp, const std::vector<float>& ts, bool sync, bool realtime,
+             bool& stop) {
         std::unordered_map<uint32_t, std::shared_ptr<VertexShader>> vss;
         std::unordered_map<uint32_t, std::shared_ptr<PixelShader>> pss;
         inner_->SetFrameSink(&sink);
@@ -1165,6 +1167,18 @@ public:
             std::memcpy(&v, p, 4);
             p += 4;
             return v;
+        };
+        // realtime: each batch and show waits for its time in the recording, from the first one's
+        Clock::time_point start{};
+        auto wait_for = [&](uint64_t ns) {
+            if (!realtime) return;
+            if (start == Clock::time_point{}) start = Clock::now() - std::chrono::nanoseconds(ns);
+            auto when = start + std::chrono::nanoseconds(ns);
+            while (!stop && Clock::now() + std::chrono::milliseconds(2) < when) {
+                Sleep(1);
+                Pump(stop);
+            }
+            while (Clock::now() < when) std::this_thread::yield();
         };
         trace::Rec type;
         std::vector<uint8_t> body;
@@ -1236,6 +1250,12 @@ public:
                     break;
                 }
                 case trace::kAt: run_to(u32(p)); break;
+                case trace::kTime: {
+                    uint64_t ns;
+                    std::memcpy(&ns, p, 8);
+                    wait_for(ns);
+                    break;
+                }
                 case trace::kEnd: {
                     run_to(b.cmds.size());
                     // The GPU idle after each batch: a playback far ahead of it does not show the same frames
@@ -1250,11 +1270,16 @@ public:
                 case trace::kShow: {
                     float t;
                     std::memcpy(&t, p, 4);
+                    if (body.size() >= 12) {  // older traces have no time on their shows
+                        uint64_t ns;
+                        std::memcpy(&ns, p + 4, 8);
+                        wait_for(ns);
+                    }
                     if (ts.empty() && interpolate_ && shown_.at != Clock::time_point{}) ShowAt(t);
                     trace::ClearOracles();
                     break;
                 }
-                default: break;  // kHash, kTime: the caller's
+                default: break;  // kHash: the caller's
             }
         }
         inner_->DrainFrames();
@@ -1418,6 +1443,7 @@ std::unique_ptr<Backend> CreateThreadedBackend(std::unique_ptr<Backend> inner) {
 // - XBE_TRACE_T=0,0.5,1: after each title frame, a frame shown at each t, else the recording's shows at theirs
 // - XBE_TRACE_VIDEO=0: no video; XBE_TRACE_CROP=w:h:x:y crops it
 // - XBE_TRACE_FAST=1: no wait for the GPU after each batch
+// - XBE_TRACE_REALTIME=1: played at the recording's pace, to watch in its window
 int PlayTrace(std::unique_ptr<Backend> inner, const wchar_t* path) {
     auto env = [](const wchar_t* name) {
         wchar_t v[512];
@@ -1483,7 +1509,7 @@ int PlayTrace(std::unique_ptr<Backend> inner, const wchar_t* path) {
     bool stop = false;
     {
         Threaded player(std::move(inner), true);
-        player.Play(rd, sink, interp, ts, env(L"XBE_TRACE_FAST") != L"1", stop);
+        player.Play(rd, sink, interp, ts, env(L"XBE_TRACE_FAST") != L"1", env(L"XBE_TRACE_REALTIME") == L"1", stop);
     }
     trace::g_play = false;
     if (sink.video) _pclose(sink.video);

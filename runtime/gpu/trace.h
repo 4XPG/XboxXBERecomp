@@ -56,7 +56,7 @@ enum Rec : uint8_t {
     kBatch,    // u32 commands, u32 bytes, u32 vs, u32 ps, Cmd[], bytes, vs ids, ps ids
     kAt,       // u32 command: the records up to the next kAt or kEnd are its reads
     kEnd,      // the rest of the batch
-    kShow,     // f32 t: an interpolated frame shown, its reads before it
+    kShow,     // f32 t, u64 ns since the start (not in older traces): an interpolated frame shown, its reads before it
     kHash,     // u64 frame shown, u64 hash: the live picture, for playback to compare
     kTime,     // u64 ns since the start: before each batch
     kGamma,    // 768 bytes
