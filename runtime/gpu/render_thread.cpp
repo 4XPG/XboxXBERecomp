@@ -977,6 +977,7 @@ private:
         inner_->TraceReset();
         rec_ = shown_ = Frame{};
         before_.clear();
+        older_.clear();
         drawn_.clear();
         groups_.clear();
         trace::Header h;
