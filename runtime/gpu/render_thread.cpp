@@ -974,12 +974,12 @@ private:
         trace::NoteRead(ring_, kHeaderRing);
         trace::Mark(-1);
         inner_->SetFrameSink(&hashes_);
-        LOGI("trace: F4 again stops it, or %u s", kTraceSeconds);
+        LOGR("trace: F4 again stops it, or %u s", kTraceSeconds);
     }
 
     void StopTrace(const char* why) {
         inner_->SetFrameSink(nullptr);
-        if (why) LOGI("trace: stopped at %s", why);
+        if (why) LOGR("trace: stopped at %s", why);
         trace::Stop();
         trace_keep_.clear();
         trace_ids_.clear();
@@ -1045,7 +1045,7 @@ private:
 public:
     // playback: the trace's records in order, on this thread; shows at the recorded t, or at each of ts after each
     // title frame
-    int Play(trace::Reader& rd, FrameSink& sink, int interp, const std::vector<float>& ts, bool& stop) {
+    int Play(trace::Reader& rd, FrameSink& sink, int interp, const std::vector<float>& ts, bool sync, bool& stop) {
         std::unordered_map<uint32_t, std::shared_ptr<VertexShader>> vss;
         std::unordered_map<uint32_t, std::shared_ptr<PixelShader>> pss;
         inner_->SetFrameSink(&sink);
@@ -1134,6 +1134,9 @@ public:
                 case trace::kAt: run_to(u32(p)); break;
                 case trace::kEnd: {
                     run_to(b.cmds.size());
+                    // The GPU idle after each batch: a playback far ahead of it does not show the same frames
+                    // twice (a few of 3,955 differed between runs on one trace, late in it; the cause is not found)
+                    if (sync) inner_->Flush();
                     bool presented = !b.cmds.empty() && b.cmds.back().op == Op::Present;
                     if (presented && interpolate_ && shown_.at != Clock::time_point{})
                         for (float t : ts) ShowAt(t);
@@ -1283,6 +1286,7 @@ std::unique_ptr<Backend> CreateThreadedBackend(std::unique_ptr<Backend> inner) {
 // - XBE_TRACE_INTERP=0/1: interpolation off or on, else as recorded
 // - XBE_TRACE_T=0,0.5,1: after each title frame, a frame shown at each t, else the recording's shows at theirs
 // - XBE_TRACE_VIDEO=0: no video; XBE_TRACE_CROP=w:h:x:y crops it
+// - XBE_TRACE_FAST=1: no wait for the GPU after each batch
 int PlayTrace(std::unique_ptr<Backend> inner, const wchar_t* path) {
     auto env = [](const wchar_t* name) {
         wchar_t v[512];
@@ -1339,7 +1343,7 @@ int PlayTrace(std::unique_ptr<Backend> inner, const wchar_t* path) {
                          L" -i - " + (crop.empty() ? L"" : L"-vf crop=" + crop + L" ") +
                          L"-c:v libx264rgb -qp 0 -preset ultrafast \"" + (out / L"frames.mkv").wstring() + L"\"";
     }
-    LOGI("trace: playing %ls, interpolation %s, into %ls", path, on ? "on" : "off", out.c_str());
+    LOGR("trace: playing %ls, interpolation %s, into %ls", path, on ? "on" : "off", out.c_str());
     trace::g_play = true;
     uint64_t c[4] = {h.presents, h.frame, 0, 0};
     inner->TraceReset();
@@ -1348,7 +1352,7 @@ int PlayTrace(std::unique_ptr<Backend> inner, const wchar_t* path) {
     bool stop = false;
     {
         Threaded player(std::move(inner), true);
-        player.Play(rd, sink, interp, ts, stop);
+        player.Play(rd, sink, interp, ts, env(L"XBE_TRACE_FAST") != L"1", stop);
     }
     trace::g_play = false;
     if (sink.video) _pclose(sink.video);
@@ -1363,7 +1367,7 @@ int PlayTrace(std::unique_ptr<Backend> inner, const wchar_t* path) {
     else
         snprintf(summary, sizeof(summary), "%llu frames in %.1f s; none compared with the recording%s",
                  (unsigned long long)sink.frames, secs, comparable ? "" : " (other shows than it had)");
-    LOGI("trace: %s", summary);
+    LOGR("trace: %s", summary);
     if (FILE* f = _wfopen((out / L"summary.txt").c_str(), L"w")) {
         fprintf(f, "%s\n", summary);
         fclose(f);

@@ -129,7 +129,7 @@ bool Start(const std::filesystem::path& path, const Header& h) {
     g_w->thread = std::thread([] { g_w->Run(); });
     Emit(kHeader, &h, sizeof(h));
     t_record = true;
-    LOGI("trace: recording to %s", path.string().c_str());
+    LOGR("trace: recording to %s", path.string().c_str());
     return true;
 }
 
@@ -146,7 +146,7 @@ void Stop() {
     g_w->cv.notify_all();
     g_w->thread.join();
     fclose(g_w->f);
-    LOGI("trace: %s written, %.1f MB", g_w->path.string().c_str(), double(g_w->written) / 1048576.0);
+    LOGR("trace: %s written, %.1f MB", g_w->path.string().c_str(), double(g_w->written) / 1048576.0);
     delete g_w;
     g_w = nullptr;
 }
