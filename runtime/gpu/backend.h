@@ -91,5 +91,8 @@ inline std::atomic<uint64_t> g_perf_sync_late{0}, g_perf_sync_block{0};  // read
 
 // F3: save the next frame, every draw and target, under diag::CaptureDir
 inline std::atomic<bool> g_capture{false};
+// F5 and F6 (diagnosis): what a GPU trace's start clears, one half each, at the next present. 1 the render thread's
+// interpolation state, 2 the backend's targets, textures and kept frames.
+inline std::atomic<uint32_t> g_reset{0};
 
 }  // namespace gpu

@@ -167,8 +167,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_KEYDOWN:
             if (wp == VK_F3) DumpThreads();
             if (wp == VK_F4 && !(lp & (1 << 30))) gpu::trace::g_toggle = true;  // not on key repeat
+            if (wp == VK_F5 && !(lp & (1 << 30))) gpu::g_reset |= 1;
+            if (wp == VK_F6 && !(lp & (1 << 30))) gpu::g_reset |= 2;
             return 0;
         case WM_ACTIVATE:
+            LOGR("window: %s", LOWORD(wp) == WA_INACTIVE ? "inactive" : "active");
             if (LOWORD(wp) == WA_INACTIVE) {
                 // a changed display mode steps aside for the desktop, minimized, and comes back on return; not while
                 // handing over to the next instance, which runs in the same mode

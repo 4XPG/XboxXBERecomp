@@ -959,6 +959,7 @@ private:
 
     // GPU traces (gpu/trace.h), the render thread's: recorded from a present on
     void AtPresent() {
+        if (uint32_t what = g_reset.exchange(0)) Reset(what);
         bool toggle = trace::g_toggle.exchange(false);
         if (trace::Recording()) {
             const char* why = toggle ? nullptr
@@ -969,6 +970,24 @@ private:
             if (!why || *why) StopTrace(why);
         } else if (toggle) {
             StartTrace();
+        }
+    }
+
+    // F5 / F6: half of what a trace's start clears each, to tell which half a fault that a recording's start clears
+    // lives in
+    void Reset(uint32_t what) {
+        if (what & 1) {
+            LOGR("reset (F5): interpolation state, %zu draws shown, %zu before, %zu targets drawn, %zu key groups",
+                 shown_.draws.size(), before_.size(), drawn_.size(), groups_.size());
+            rec_ = shown_ = Frame{};
+            before_.clear();
+            older_.clear();
+            drawn_.clear();
+            groups_.clear();
+        }
+        if (what & 2) {
+            LOGR("reset (F6): the backend's targets, textures and kept frames");
+            inner_->TraceReset();
         }
     }
 
