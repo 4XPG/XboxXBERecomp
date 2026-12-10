@@ -628,6 +628,8 @@ private:
     // diagnosis (F5, F6): the in-between frames' draws and the geometry they took, in windows of 2 s
     struct InterpStats {
         uint64_t shows = 0, draws = 0, kept = 0, miss[4] = {};
+        uint64_t behind = 0, behind_max = 0;    // submissions the GPU had not finished, at each in-between frame
+        uint64_t fence_ns = 0, fence_waits = 0;  // the render thread waiting for the GPU
     };
     InterpStats interp_now_, interp_last_;
     std::chrono::steady_clock::time_point interp_window_{};
@@ -1078,8 +1080,12 @@ void D3D12Backend::Flush() {
 }
 
 void D3D12Backend::WaitFence(uint64_t value) {
+    if (fence_->GetCompletedValue() >= value) return;
+    auto t = std::chrono::steady_clock::now();
     fence_->SetEventOnCompletion(value, event_);
     WaitForSingleObject(event_, INFINITE);
+    interp_now_.fence_ns += uint64_t((std::chrono::steady_clock::now() - t).count());
+    interp_now_.fence_waits++;
 }
 
 void D3D12Backend::SetFullViewport(uint32_t w, uint32_t h) {
@@ -3757,6 +3763,11 @@ void D3D12Backend::ShowReplay(const Surface& front) {
     Transition(lut_.Get(), lut_state_, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     DrawFrame(t, swap_->GetCurrentBackBufferIndex());
     Submit(false);
+    {
+        uint64_t behind = fence_value_ - fence_->GetCompletedValue();
+        interp_now_.behind += behind;
+        interp_now_.behind_max = std::max(interp_now_.behind_max, behind);
+    }
     if (sink_) PollShown();
     bool vsync = app::Get().vsync;
     auto perf_swap = PerfClock::now();
@@ -4155,6 +4166,10 @@ void D3D12Backend::LogInterpStats(const char* why) {
              why, s == &interp_last_ ? "2 s before," : "since,", (unsigned long long)s->shows,
              (unsigned long long)s->draws, (unsigned long long)s->kept, (unsigned long long)s->miss[0],
              (unsigned long long)s->miss[1], (unsigned long long)s->miss[2], (unsigned long long)s->miss[3]);
+        LOGR("%s: %s GPU behind by %.1f submissions (at most %llu); the render thread waited for it %.1f ms in %llu "
+             "waits",
+             why, s == &interp_last_ ? "2 s before," : "since,", double(s->behind) / double(std::max<uint64_t>(s->shows, 1)),
+             (unsigned long long)s->behind_max, s->fence_ns / 1e6, (unsigned long long)s->fence_waits);
     }
 }
 

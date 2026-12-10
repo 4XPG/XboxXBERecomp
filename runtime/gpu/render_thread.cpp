@@ -991,7 +991,13 @@ private:
     // lives in
     void Reset(uint32_t what) {
         const char* key = what & 1 ? "reset (F5)" : "reset (F6)";
+        StatsWaits(stats_now_, false);
         for (const Stats* st : {&stats_last_, &stats_now_}) {
+            const uint64_t* w = st->title_wait;
+            LOGR("%s: %s the title waited for the render thread: read-back %.1f, resource %.1f, fence %.1f, flush %.1f, "
+                 "copy %.1f, next frame %.1f ms",
+                 key, st == &stats_last_ ? "2 s before," : "since,", w[0] / 1e6, w[1] / 1e6, w[2] / 1e6, w[3] / 1e6,
+                 w[4] / 1e6, w[5] / 1e6);
             uint32_t n = std::max<uint32_t>(st->shows, 1);
             LOGR("%s: %s in-between frames %u, title frames %u, gap %.1f..%.1f ms, %.2f ms each (at most %.2f); a "
                  "frame's draws %.1f, paired %.1f, blended %.1f",
@@ -1316,11 +1322,21 @@ private:
         uint32_t shows = 0, frames = 0;
         double gap_min = 1e9, gap_max = 0, show_ms = 0, show_ms_max = 0;
         uint64_t draws = 0, paired = 0, blended = 0;
+        uint64_t title_wait[size_t(WaitFor::Count)] = {};  // the title thread waiting for the render thread, ns
     };
+    uint64_t stats_wait_base_[size_t(WaitFor::Count)] = {};
+    void StatsWaits(Stats& st, bool rebase) {
+        for (size_t k = 0; k < size_t(WaitFor::Count); k++) {
+            uint64_t v = g_perf_wait_kind_ns[k].load();
+            st.title_wait[k] = v >= stats_wait_base_[k] ? v - stats_wait_base_[k] : 0;
+            if (rebase) stats_wait_base_[k] = v;
+        }
+    }
     Stats stats_now_, stats_last_;
     Clock::time_point stats_window_{};
     Stats& StatsNow(Clock::time_point now) {
         if (now - stats_window_ > std::chrono::seconds(2)) {
+            StatsWaits(stats_now_, true);
             stats_last_ = stats_now_;
             stats_now_ = {};
             stats_window_ = now;
