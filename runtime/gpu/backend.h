@@ -59,6 +59,21 @@ public:
     // until the GPU has drawn present number n, counted from 0; any thread
     virtual void WaitGpuFrame(uint64_t /*n*/) {}
 
+    // GPU traces (gpu/trace.h): a recording starts from nothing kept, targets, textures and the frames kept for
+    // replays, so its playback starts the same; counters[2] are the present and frame counts, read or set
+    virtual void TraceReset() {}
+    virtual void TraceCounters(uint64_t* /*counters*/, bool /*set*/) {}
+    // the render thread's interpolation switch, which the title's frames keep their reads and geometry by
+    virtual void SetInterpolation(bool) {}
+    // every frame shown, as the window shows it before the overlay, a few frames late
+    struct FrameSink {
+        virtual ~FrameSink() = default;
+        virtual void Shown(uint64_t index, const uint8_t* bgra, uint32_t w, uint32_t h, uint32_t pitch) = 0;
+    };
+    virtual void SetFrameSink(FrameSink*) {}
+    // the frames still in flight to the sink: waits for them
+    virtual void DrainFrames() {}
+
 private:
     uint32_t fence_ = 0;
 };
@@ -66,6 +81,8 @@ private:
 std::unique_ptr<Backend> CreateBackend();
 // the same backend driven from a thread of its own: calls return once recorded
 std::unique_ptr<Backend> CreateThreadedBackend(std::unique_ptr<Backend> inner);
+// XBE_TRACE_PLAY: a recorded trace through inner on this thread, which owns the window; the process exit code
+int PlayTrace(std::unique_ptr<Backend> inner, const wchar_t* path);
 
 // perf diagnostic: the title's thread recording for the render thread, and waiting on it
 inline std::atomic<uint64_t> g_perf_capture_ns{0}, g_perf_wait_ns{0}, g_perf_waits{0};

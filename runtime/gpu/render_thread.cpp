@@ -16,7 +16,9 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <cstdio>
 #include <deque>
+#include <filesystem>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -29,6 +31,7 @@
 #include "gpu/backend.h"
 #include "gpu/shaders.h"
 #include "gpu/simple_dirty.h"
+#include "gpu/trace.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
 
@@ -59,6 +62,7 @@ struct Cmd {
 
 struct Batch {
     uint64_t id = 0;
+    uint64_t ring_from = 0, ring_to = 0;  // the header ring bytes written for it, as positions
     std::vector<Cmd> cmds;
     std::vector<uint8_t> bytes;
     std::vector<std::shared_ptr<VertexShader>> vs;
@@ -101,12 +105,18 @@ uint64_t Ns(Clock::time_point t) { return uint64_t(std::chrono::duration_cast<st
 
 class Threaded final : public Backend {
 public:
-    explicit Threaded(std::unique_ptr<Backend> inner) : inner_(std::move(inner)), ranges_(StateRanges()) {
-        ring_ = mem::AllocSystem(kHeaderRing, 64);
+    explicit Threaded(std::unique_ptr<Backend> inner, bool player = false)
+        : inner_(std::move(inner)), ranges_(StateRanges()), player_(player) {
         cur_ = NewBatch();
+        if (player) return;  // a trace's commands, on the caller's thread
+        ring_ = mem::AllocSystem(kHeaderRing, 64);
         std::thread([this] { Run(); }).detach();
     }
     ~Threaded() override {
+        if (player_) {
+            exited_ = true;
+            return;
+        }
         {
             std::lock_guard lock(m_);
             stop_ = true;
@@ -389,6 +399,8 @@ private:
 
     uint64_t Submit() {
         uint64_t id = cur_->id;
+        cur_->ring_from = batch_ring_;
+        cur_->ring_to = batch_ring_ = ring_pos_;
         {
             std::lock_guard lock(m_);
             queue_.push_back(cur_);
@@ -421,7 +433,7 @@ private:
                 reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription"))))
             set(GetCurrentThread(), L"render");
         for (;;) {
-            interpolate_ = app::Get().frame_interpolation;
+            SetInterp(app::Get().frame_interpolation);
             bool showing = interpolate_ && shown_.at != Clock::time_point{};
             // The title's commands go first, replays fill the time between them. A replay that takes longer than a
             // refresh would otherwise be due again as it ends, and the title, waiting on its frame, would never run.
@@ -444,10 +456,15 @@ private:
                 if (showing && Clock::now() >= next_show_) Show();
                 continue;
             }
-            for (const Cmd& c : b->cmds) {
-                if (interpolate_) Record(*b, c);
-                Execute(*b, c);
+            bool tracing = trace::Recording(), presented = false;
+            if (tracing) TraceBatch(*b);
+            for (size_t i = 0; i < b->cmds.size(); i++) {
+                Step(*b, b->cmds[i]);
+                if (tracing) trace::Mark(int32_t(i));
+                presented = presented || b->cmds[i].op == Op::Present;
             }
+            if (tracing) trace::Emit(trace::kEnd, nullptr, 0);
+            if (presented) AtPresent();
             uint64_t id = b->id;
             b->cmds.clear();
             b->bytes.clear();
@@ -463,6 +480,20 @@ private:
         std::lock_guard lock(m_);
         exited_ = true;
         done_cv_.notify_all();
+    }
+
+    void Step(const Batch& b, const Cmd& c) {
+        if (interpolate_) Record(b, c);
+        Execute(b, c);
+    }
+
+    void SetInterp(bool on) {
+        if (on == interpolate_ && interp_sent_) return;
+        interpolate_ = on;
+        interp_sent_ = true;
+        inner_->SetInterpolation(on);
+        uint8_t v = on;
+        if (trace::Recording()) trace::Emit(trace::kInterp, &v, 1);
     }
 
     void Execute(const Batch& b, const Cmd& c) {
@@ -495,7 +526,11 @@ private:
             case Op::Sync: inner_->Sync(c.a, 0); break;
             case Op::RecordLate: inner_->RecordLate(c.a); break;
             case Op::Flush: inner_->Flush(); break;
-            case Op::Gamma: inner_->SetGamma(data); break;
+            case Op::Gamma:
+                std::memcpy(gamma_, data, sizeof(gamma_));
+                have_gamma_ = true;
+                inner_->SetGamma(data);
+                break;
             case Op::ClearReport: inner_->ClearReport(); break;
             case Op::GetReport: inner_->GetReport(c.a); break;
         }
@@ -804,6 +839,15 @@ private:
         auto now = Clock::now();
         next_show_ = std::max(next_show_ + period, now);
         float t = std::clamp(duration<float>(now - shown_.at).count() * float(console), 0.0f, 1.0f);
+        ShowAt(t);
+        if (trace::Recording()) {
+            trace::Mark(-1);
+            trace::Emit(trace::kShow, &t, sizeof(t));
+        }
+    }
+
+    // shown_ drawn again with its draws' transforms at t between before_'s (0) and its own (1)
+    void ShowAt(float t) {
         State& s = replay_;
         s = shown_.start;
         std::array<std::array<float, 4>, 192> vsc;
@@ -843,6 +887,276 @@ private:
         inner_->SetReplay(false);
     }
 
+    // GPU traces (gpu/trace.h), the render thread's: recorded from a present on
+    void AtPresent() {
+        bool toggle = trace::g_toggle.exchange(false);
+        if (trace::Recording()) {
+            const char* why = toggle ? nullptr
+                              : Clock::now() - trace_t0_ > std::chrono::seconds(kTraceSeconds) ? "30 s"
+                              : trace::Written() > kTraceBytes                                  ? "the size cap"
+                              : app::Get().render_percent != trace_percent_                    ? "a render scale change"
+                                                                                                 : "";
+            if (!why || *why) StopTrace(why);
+        } else if (toggle) {
+            StartTrace();
+        }
+    }
+
+    void StartTrace() {
+        // nothing kept from before: playback starts from the same nothing
+        inner_->TraceReset();
+        rec_ = shown_ = Frame{};
+        before_.clear();
+        drawn_.clear();
+        groups_.clear();
+        trace::Header h;
+        h.state_size = sizeof(State);
+        h.cmd_size = sizeof(Cmd);
+        uint64_t c[4] = {};
+        inner_->TraceCounters(c, false);
+        h.presents = c[0];
+        h.frame = c[1];
+        h.guest_w = uint32_t(c[2]);
+        h.guest_h = uint32_t(c[3]);
+        RECT rc{};
+        GetClientRect(static_cast<HWND>(app::Window()), &rc);
+        h.window_w = uint32_t(std::max<LONG>(rc.right - rc.left, 1));
+        h.window_h = uint32_t(std::max<LONG>(rc.bottom - rc.top, 1));
+        app::Mode out = app::Output();
+        h.output_w = out.width;
+        h.output_h = out.height;
+        h.render_percent = trace_percent_ = app::Get().render_percent;
+        h.aniso = app::Get().aniso;
+        h.console_hz = app::ConsoleRefresh();
+        h.monitor_hz = app::MonitorRefresh();
+        h.interp = interpolate_;
+        h.ring = ring_;
+        h.ring_size = kHeaderRing;
+        SYSTEMTIME tm;
+        GetLocalTime(&tm);
+        char name[32];
+        snprintf(name, sizeof(name), "%04u%02u%02u_%02u%02u%02u.xtrc", tm.wYear, tm.wMonth, tm.wDay, tm.wHour,
+                 tm.wMinute, tm.wSecond);
+        if (!trace::Start(app::ExeDir() / "recordings" / name, h)) return;
+        trace_ids_.clear();
+        trace_keep_.clear();
+        trace_t0_ = Clock::now();
+        uint32_t ids[2] = {TraceVs(state_.vs), TracePs(state_.ps)};
+        const uint8_t* st = reinterpret_cast<const uint8_t*>(&state_);
+        size_t vs_at = At(state_, &state_.vs), vsc_at = At(state_, &state_.vsc);
+        trace::Emit(trace::kState, {{ids, sizeof(ids)}, {st, vs_at}, {st + vsc_at, sizeof(State) - vsc_at}});
+        if (have_gamma_) trace::Emit(trace::kGamma, gamma_, sizeof(gamma_));
+        uint8_t on = interpolate_;
+        trace::Emit(trace::kInterp, &on, 1);
+        // guest memory as it is: physical memory and the header ring, which the state's headers point into
+        trace::NoteRead(mem::kContiguousBase, mem::kPhysicalSize);
+        trace::NoteRead(ring_, kHeaderRing);
+        trace::Mark(-1);
+        inner_->SetFrameSink(&hashes_);
+        LOGI("trace: F4 again stops it, or %u s", kTraceSeconds);
+    }
+
+    void StopTrace(const char* why) {
+        inner_->SetFrameSink(nullptr);
+        if (why) LOGI("trace: stopped at %s", why);
+        trace::Stop();
+        trace_keep_.clear();
+        trace_ids_.clear();
+    }
+
+    // a shader's id in the trace, written the first time
+    uint32_t TraceVs(const std::shared_ptr<VertexShader>& vs) {
+        if (!vs) return ~0u;
+        auto [it, made] = trace_ids_.try_emplace(vs.get(), uint32_t(trace_ids_.size()));
+        if (!made) return it->second;
+        trace_keep_.push_back(vs);
+        uint32_t head[5] = {it->second, vs->handle, vs->program_type, uint32_t(vs->decl.size()), uint32_t(vs->program.size())};
+        uint32_t nconst = uint32_t(vs->constants.size());
+        trace::Emit(trace::kVs, {{head, sizeof(head)},
+                                 {&vs->hash, 8},
+                                 {vs->decl.data(), vs->decl.size() * 4},
+                                 {vs->program.data(), vs->program.size() * 4},
+                                 {vs->inputs.data(), sizeof(vs->inputs)},
+                                 {vs->stream_stride.data(), sizeof(vs->stream_stride)},
+                                 {&nconst, 4},
+                                 {vs->constants.data(), vs->constants.size() * sizeof(vs->constants[0])}});
+        return it->second;
+    }
+    uint32_t TracePs(const std::shared_ptr<PixelShader>& ps) {
+        if (!ps) return ~0u;
+        auto [it, made] = trace_ids_.try_emplace(ps.get(), uint32_t(trace_ids_.size()));
+        if (!made) return it->second;
+        trace_keep_.push_back(ps);
+        trace::Emit(trace::kPs, {{&it->second, 4}, {&ps->handle, 4}, {ps->def, sizeof(ps->def)}});
+        return it->second;
+    }
+
+    // a batch as it starts: its commands, its shaders, the header ring bytes written for it
+    void TraceBatch(const Batch& b) {
+        uint64_t ns = Ns(trace_t0_);
+        trace::Emit(trace::kTime, &ns, 8);
+        trace_vs_.clear();
+        trace_ps_.clear();
+        for (const auto& v : b.vs) trace_vs_.push_back(TraceVs(v));
+        for (const auto& p : b.ps) trace_ps_.push_back(TracePs(p));
+        uint32_t head[4] = {uint32_t(b.cmds.size()), uint32_t(b.bytes.size()), uint32_t(b.vs.size()), uint32_t(b.ps.size())};
+        trace::Emit(trace::kBatch, {{head, sizeof(head)},
+                                    {b.cmds.data(), b.cmds.size() * sizeof(Cmd)},
+                                    {b.bytes.data(), b.bytes.size()},
+                                    {trace_vs_.data(), trace_vs_.size() * 4},
+                                    {trace_ps_.data(), trace_ps_.size() * 4}});
+        uint64_t n = std::min<uint64_t>(b.ring_to - b.ring_from, kHeaderRing);
+        for (uint64_t p = b.ring_to - n; p < b.ring_to;) {
+            uint64_t piece = std::min<uint64_t>(b.ring_to - p, kHeaderRing - p % kHeaderRing);
+            trace::NoteRead(ring_ + uint32_t(p % kHeaderRing), uint32_t(piece));
+            p += piece;
+        }
+        trace::Mark(-1);
+    }
+
+    struct HashSink final : FrameSink {
+        void Shown(uint64_t index, const uint8_t* px, uint32_t w, uint32_t h, uint32_t pitch) override {
+            uint64_t v[2] = {index, trace::FrameHash(px, w, h, pitch)};
+            trace::Emit(trace::kHash, v, sizeof(v));
+        }
+    };
+
+public:
+    // playback: the trace's records in order, on this thread; shows at the recorded t, or at each of ts after each
+    // title frame
+    int Play(trace::Reader& rd, FrameSink& sink, int interp, const std::vector<float>& ts, bool& stop) {
+        std::unordered_map<uint32_t, std::shared_ptr<VertexShader>> vss;
+        std::unordered_map<uint32_t, std::shared_ptr<PixelShader>> pss;
+        inner_->SetFrameSink(&sink);
+        if (interp >= 0) SetInterp(interp != 0);
+        Batch b;
+        size_t next = 0;
+        auto run_to = [&](size_t end) {
+            for (; next < end && next < b.cmds.size(); next++) Step(b, b.cmds[next]);
+            trace::ClearOracles();
+        };
+        auto u32 = [](const uint8_t*& p) {
+            uint32_t v;
+            std::memcpy(&v, p, 4);
+            p += 4;
+            return v;
+        };
+        trace::Rec type;
+        std::vector<uint8_t> body;
+        uint64_t batches = 0;
+        while (!stop && rd.Next(type, body)) {
+            const uint8_t* p = body.data();
+            switch (type) {
+                case trace::kMem: trace::ApplyMem(p, body.size()); break;
+                case trace::kOracle: trace::QueueOracle(p, body.size()); break;
+                case trace::kVs: {
+                    auto vs = std::make_shared<VertexShader>();
+                    uint32_t id = u32(p);
+                    vs->handle = u32(p);
+                    vs->program_type = u32(p);
+                    uint32_t nd = u32(p), np = u32(p);
+                    std::memcpy(&vs->hash, p, 8);
+                    p += 8;
+                    vs->decl.assign(reinterpret_cast<const uint32_t*>(p), reinterpret_cast<const uint32_t*>(p) + nd);
+                    p += nd * 4;
+                    vs->program.assign(reinterpret_cast<const uint32_t*>(p), reinterpret_cast<const uint32_t*>(p) + np);
+                    p += np * 4;
+                    std::memcpy(vs->inputs.data(), p, sizeof(vs->inputs));
+                    p += sizeof(vs->inputs);
+                    std::memcpy(vs->stream_stride.data(), p, sizeof(vs->stream_stride));
+                    p += sizeof(vs->stream_stride);
+                    vs->constants.resize(u32(p));
+                    std::memcpy(vs->constants.data(), p, vs->constants.size() * sizeof(vs->constants[0]));
+                    vss[id] = vs;
+                    break;
+                }
+                case trace::kPs: {
+                    auto ps = std::make_shared<PixelShader>();
+                    uint32_t id = u32(p);
+                    ps->handle = u32(p);
+                    std::memcpy(ps->def, p, sizeof(ps->def));
+                    pss[id] = ps;
+                    break;
+                }
+                case trace::kState: {
+                    uint32_t vi = u32(p), pi = u32(p);
+                    uint8_t* st = reinterpret_cast<uint8_t*>(&state_);
+                    size_t vs_at = At(state_, &state_.vs), vsc_at = At(state_, &state_.vsc);
+                    std::memcpy(st, p, vs_at);
+                    std::memcpy(st + vsc_at, p + vs_at, sizeof(State) - vsc_at);
+                    state_.vs = vi == ~0u ? nullptr : vss[vi];
+                    state_.ps = pi == ~0u ? nullptr : pss[pi];
+                    break;
+                }
+                case trace::kGamma:
+                    std::memcpy(gamma_, p, sizeof(gamma_));
+                    have_gamma_ = true;
+                    inner_->SetGamma(gamma_);
+                    break;
+                case trace::kInterp:
+                    if (interp < 0) SetInterp(p[0] != 0);
+                    break;
+                case trace::kBatch: {
+                    uint32_t nc = u32(p), nb = u32(p), nv = u32(p), np = u32(p);
+                    b.cmds.resize(nc);
+                    std::memcpy(b.cmds.data(), p, nc * sizeof(Cmd));
+                    p += nc * sizeof(Cmd);
+                    b.bytes.assign(p, p + nb);
+                    p += nb;
+                    b.vs.clear();
+                    b.ps.clear();
+                    for (uint32_t i = 0; i < nv; i++) b.vs.push_back(vss[u32(p)]);
+                    for (uint32_t i = 0; i < np; i++) b.ps.push_back(pss[u32(p)]);
+                    next = 0;
+                    break;
+                }
+                case trace::kAt: run_to(u32(p)); break;
+                case trace::kEnd: {
+                    run_to(b.cmds.size());
+                    bool presented = !b.cmds.empty() && b.cmds.back().op == Op::Present;
+                    if (presented && interpolate_ && shown_.at != Clock::time_point{})
+                        for (float t : ts) ShowAt(t);
+                    if ((++batches & 15) == 0) Pump(stop);
+                    break;
+                }
+                case trace::kShow: {
+                    float t;
+                    std::memcpy(&t, p, 4);
+                    if (ts.empty() && interpolate_ && shown_.at != Clock::time_point{}) ShowAt(t);
+                    trace::ClearOracles();
+                    break;
+                }
+                default: break;  // kHash, kTime: the caller's
+            }
+        }
+        inner_->DrainFrames();
+        inner_->SetFrameSink(nullptr);
+        return 0;
+    }
+
+private:
+    static void Pump(bool& stop) {
+        MSG msg;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) stop = true;
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    static constexpr uint32_t kTraceSeconds = 30;
+    static constexpr uint64_t kTraceBytes = 8ull << 30;
+    bool player_ = false;
+    bool interp_sent_ = false;
+    uint8_t gamma_[768] = {};
+    bool have_gamma_ = false;
+    Clock::time_point trace_t0_{};
+    uint32_t trace_percent_ = 0;
+    std::unordered_map<const void*, uint32_t> trace_ids_;
+    std::vector<std::shared_ptr<void>> trace_keep_;
+    std::vector<uint32_t> trace_vs_, trace_ps_;
+    HashSink hashes_;
+
     std::unique_ptr<Backend> inner_;
     std::vector<Range> ranges_;
 
@@ -869,6 +1183,7 @@ private:
     std::unordered_set<uint32_t> written_;  // surfaces drawn since their last read-back, by data address
     std::unordered_set<uint64_t> logged_;   // perf diagnostic: read-backs named once, by address and kind
     uint64_t next_id_ = 0, last_present_ = 0;
+    uint64_t batch_ring_ = 0;  // ring_pos_ at the last Submit
     uint64_t presents_ = 0;
 
     // the render thread
@@ -896,8 +1211,142 @@ private:
     bool stop_ = false, exited_ = false;
 };
 
+// playback's frames: their hashes against the recording's, a lossless video through ffmpeg when it is on the path
+struct PlaySink final : Backend::FrameSink {
+    std::unordered_map<uint64_t, uint64_t> live;  // the recording's hashes by frame shown
+    FILE* csv = nullptr;
+    FILE* video = nullptr;
+    std::wstring video_cmd;
+    uint64_t frames = 0, compared = 0, differ = 0, first_differ = ~0ull;
+
+    void Shown(uint64_t index, const uint8_t* px, uint32_t w, uint32_t h, uint32_t pitch) override {
+        uint64_t hash = trace::FrameHash(px, w, h, pitch);
+        frames++;
+        auto it = live.find(index);
+        const char* match = "";
+        if (it != live.end()) {
+            compared++;
+            match = it->second == hash ? "same" : "differs";
+            if (it->second != hash) {
+                if (!differ) first_differ = index;
+                differ++;
+            }
+        }
+        if (csv) {
+            if (it != live.end())
+                fprintf(csv, "%llu,%016llx,%016llx,%s\n", (unsigned long long)index, (unsigned long long)hash,
+                        (unsigned long long)it->second, match);
+            else
+                fprintf(csv, "%llu,%016llx,,\n", (unsigned long long)index, (unsigned long long)hash);
+        }
+        if (!video_cmd.empty() && !video) {
+            wchar_t size[32];
+            swprintf(size, 32, L" -s %ux%u", w, h);
+            std::wstring cmd = video_cmd;
+            cmd.replace(cmd.find(L"%SIZE%"), 6, size);
+            video = _wpopen(cmd.c_str(), L"wb");
+            if (!video) video_cmd.clear();
+        }
+        if (video)
+            for (uint32_t y = 0; y < h; y++) fwrite(px + size_t(y) * pitch, 1, size_t(w) * 4, video);
+    }
+};
+
 }  // namespace
 
 std::unique_ptr<Backend> CreateThreadedBackend(std::unique_ptr<Backend> inner) { return std::make_unique<Threaded>(std::move(inner)); }
+
+// XBE_TRACE_PLAY=<file>, with
+// - XBE_TRACE_OUT: the folder for frames.csv, summary.txt and frames.mkv; the trace's name + "_play" by default
+// - XBE_TRACE_INTERP=0/1: interpolation off or on, else as recorded
+// - XBE_TRACE_T=0,0.5,1: after each title frame, a frame shown at each t, else the recording's shows at theirs
+// - XBE_TRACE_VIDEO=0: no video; XBE_TRACE_CROP=w:h:x:y crops it
+int PlayTrace(std::unique_ptr<Backend> inner, const wchar_t* path) {
+    auto env = [](const wchar_t* name) {
+        wchar_t v[512];
+        DWORD n = GetEnvironmentVariableW(name, v, 512);
+        return n && n < 512 ? std::wstring(v, n) : std::wstring();
+    };
+    trace::Reader rd;
+    if (!rd.Open(path)) {
+        LOGE("trace: could not read %ls", path);
+        return 1;
+    }
+    const trace::Header& h = rd.header();
+    if (h.state_size != sizeof(State) || h.cmd_size != sizeof(Cmd)) {
+        LOGE("trace: recorded by another build (state %u, command %u bytes; this one %zu, %zu)", h.state_size,
+             h.cmd_size, sizeof(State), sizeof(Cmd));
+        return 1;
+    }
+    std::filesystem::path out = env(L"XBE_TRACE_OUT");
+    if (out.empty()) out = std::filesystem::path(path).replace_extension().wstring() + L"_play";
+    std::error_code ec;
+    std::filesystem::create_directories(out, ec);
+    int interp = -1;
+    if (auto v = env(L"XBE_TRACE_INTERP"); !v.empty()) interp = v[0] == L'1';
+    std::vector<float> ts;
+    for (std::wstring v = env(L"XBE_TRACE_T"); !v.empty();) {
+        size_t c = v.find(L',');
+        ts.push_back(std::wcstof(v.substr(0, c).c_str(), nullptr));
+        v = c == std::wstring::npos ? std::wstring() : v.substr(c + 1);
+    }
+    bool on = interp >= 0 ? interp == 1 : h.interp != 0;
+    PlaySink sink;
+    // a first pass for the recording's hashes, which come a few frames late
+    {
+        trace::Reader scan;
+        scan.Open(path);
+        trace::Rec type;
+        std::vector<uint8_t> body;
+        while (scan.Next(type, body))
+            if (type == trace::kHash && body.size() >= 16) {
+                uint64_t v[2];
+                std::memcpy(v, body.data(), 16);
+                sink.live[v[0]] = v[1];
+            }
+    }
+    // the recording's frames stand for these only when they show the same frames
+    bool comparable = ts.empty() && on == (h.interp != 0);
+    if (!comparable) sink.live.clear();
+    sink.csv = _wfopen((out / L"frames.csv").c_str(), L"w");
+    if (sink.csv) fprintf(sink.csv, "frame,hash,live,match\n");
+    if (env(L"XBE_TRACE_VIDEO") != L"0") {
+        uint32_t rate = on ? (h.monitor_hz ? h.monitor_hz : 60) : h.console_hz;
+        std::wstring crop = env(L"XBE_TRACE_CROP");
+        sink.video_cmd = L"ffmpeg -y -loglevel error -f rawvideo -pix_fmt bgra%SIZE% -r " + std::to_wstring(rate) +
+                         L" -i - " + (crop.empty() ? L"" : L"-vf crop=" + crop + L" ") +
+                         L"-c:v libx264rgb -qp 0 -preset ultrafast \"" + (out / L"frames.mkv").wstring() + L"\"";
+    }
+    LOGI("trace: playing %ls, interpolation %s, into %ls", path, on ? "on" : "off", out.c_str());
+    trace::g_play = true;
+    uint64_t c[4] = {h.presents, h.frame, 0, 0};
+    inner->TraceReset();
+    inner->TraceCounters(c, true);
+    auto t0 = std::chrono::steady_clock::now();
+    bool stop = false;
+    {
+        Threaded player(std::move(inner), true);
+        player.Play(rd, sink, interp, ts, stop);
+    }
+    trace::g_play = false;
+    if (sink.video) _pclose(sink.video);
+    if (sink.csv) fclose(sink.csv);
+    double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    char summary[256];
+    if (sink.compared)
+        snprintf(summary, sizeof(summary), "%llu frames in %.1f s; %llu compared with the recording, %llu differ%s",
+                 (unsigned long long)sink.frames, secs, (unsigned long long)sink.compared,
+                 (unsigned long long)sink.differ,
+                 sink.differ ? (", the first is frame " + std::to_string(sink.first_differ)).c_str() : "");
+    else
+        snprintf(summary, sizeof(summary), "%llu frames in %.1f s; none compared with the recording%s",
+                 (unsigned long long)sink.frames, secs, comparable ? "" : " (other shows than it had)");
+    LOGI("trace: %s", summary);
+    if (FILE* f = _wfopen((out / L"summary.txt").c_str(), L"w")) {
+        fprintf(f, "%s\n", summary);
+        fclose(f);
+    }
+    return sink.differ ? 2 : 0;
+}
 
 }  // namespace gpu

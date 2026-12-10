@@ -38,6 +38,7 @@
 #include "gpu/shaders.h"
 #include "gpu/texture.h"
 #include "gpu/texturedumper.h"
+#include "gpu/trace.h"
 #include "gpu/vertex.h"
 #include "kernel/kernel.h"
 
@@ -300,28 +301,32 @@ constexpr uint32_t kSigSamples = 64;
 constexpr uint32_t kSigSampleBytes = 64;
 
 uint64_t MemSig(uint32_t data, uint32_t total) {
-    const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(data));
-    uint64_t sig = Hash(&total, sizeof(total));
-    g_perf.sigs++;
-    g_perf.sig_bytes += total <= kSigWholeMax ? total : kSigSamples * kSigSampleBytes;
-    if (total <= kSigWholeMax) return Hash(p, total, sig);
-    for (uint32_t i = 0; i < kSigSamples; i++) {
-        const uint8_t* sample = p + uint64_t(total - kSigSampleBytes) * i / (kSigSamples - 1);
-        sig = Hash(sample, kSigSampleBytes, sig);
-    }
-    return sig;
+    return trace::Oracle(trace::kMemSig, data, [&] {
+        const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(data));
+        uint64_t sig = Hash(&total, sizeof(total));
+        g_perf.sigs++;
+        g_perf.sig_bytes += total <= kSigWholeMax ? total : kSigSamples * kSigSampleBytes;
+        if (total <= kSigWholeMax) return Hash(p, total, sig);
+        for (uint32_t i = 0; i < kSigSamples; i++) {
+            const uint8_t* sample = p + uint64_t(total - kSigSampleBytes) * i / (kSigSamples - 1);
+            sig = Hash(sample, kSigSampleBytes, sig);
+        }
+        return sig;
+    });
 }
 
 // MemSig samples a big surface and misses small writes (XFONT text): after a Sync every byte is compared
 bool Changed(const Target& t) {
     if (t.drawn || t.read.empty()) return false;
-    uint32_t row = t.gw * 4;
-    uint32_t pitch = GuestPitch(t.gw);
-    const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(t.data));
-    for (uint32_t y = 0; y < t.gh; y++) {
-        if (std::memcmp(p + size_t(y) * pitch, &t.read[size_t(y) * row], row)) return true;
-    }
-    return false;
+    return trace::Oracle(trace::kChanged, t.data, [&] {
+        uint32_t row = t.gw * 4;
+        uint32_t pitch = GuestPitch(t.gw);
+        const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(t.data));
+        for (uint32_t y = 0; y < t.gh; y++) {
+            if (std::memcmp(p + size_t(y) * pitch, &t.read[size_t(y) * row], row)) return uint64_t(1);
+        }
+        return uint64_t(0);
+    }) != 0;
 }
 
 // a lock alone proves nothing, reads lock too: only changed bytes mean the CPU wrote it
@@ -489,6 +494,12 @@ public:
         h = guest_h_;
     }
     uint64_t Presents() const override { return presents_; }
+
+    void TraceReset() override;
+    void TraceCounters(uint64_t* counters, bool set) override;
+    void SetInterpolation(bool on) override { interp_ = on; }
+    void SetFrameSink(FrameSink* sink) override { sink_ = sink; }
+    void DrainFrames() override;
 
 private:
     struct Frame {
@@ -777,6 +788,21 @@ private:
     std::unordered_map<uint64_t, Target> inputs_, inputs_next_;
     void Snapshot(Target& to, Target& from);
     void Hold(Target& t) { Snapshot(held_, t); }
+    bool interp_ = false;  // the render thread's interpolation switch
+    // shown frames on their way to sink_: back buffer copies, read once the GPU is past them
+    struct ShownCopy {
+        ComPtr<ID3D12Resource> rb;
+        uint64_t bytes = 0, fence = 0, index = 0;
+        uint32_t w = 0, h = 0, pitch = 0;
+        bool busy = false;
+    };
+    FrameSink* sink_ = nullptr;
+    std::array<ShownCopy, kFrames + 1> shown_copies_;
+    uint32_t shown_next_ = 0;
+    uint64_t shown_index_ = 0;
+    void CopyShown(uint32_t bi, D3D12_RESOURCE_STATES& bs);
+    void DeliverShown(ShownCopy& c);
+    void PollShown();
     std::filesystem::path cap_dir_;
     uint32_t cap_i_ = 0;
     uint32_t cap_rt_ = 0;
@@ -1342,6 +1368,7 @@ bool D3D12Backend::DepthCopy(const State& s) {
 std::vector<uint8_t> LatchCpuChanges(Target& t) {
     std::vector<uint8_t> px(t.read.size(), 0);
     uint32_t guest_pitch = GuestPitch(t.gw);
+    trace::Read(t.data, guest_pitch * t.gh);
     const uint8_t* guest = static_cast<const uint8_t*>(kernel::HostPtr(t.data));
     for (uint32_t y = 0; y < t.gh; y++) {
         for (uint32_t x = 0; x < t.gw; x++) {
@@ -1391,6 +1418,7 @@ void D3D12Backend::UploadTarget(Target& t, const Surface& s) {
         pitch = t.gw * 4;
         px = LatchCpuChanges(t);
     } else {
+        trace::Read(d.data, TotalSize(d));
         DecodeLevel(d, 0, 0, static_cast<const uint8_t*>(kernel::HostPtr(d.data)), nullptr, px, pitch);
     }
     ComPtr<ID3D12Resource> tex = CreatePixelTexture(px, pitch, d.width, d.height);
@@ -1891,6 +1919,7 @@ void ReadStagePalette(const State& s, int stage, const TextureDesc& d, StagePale
     palette.va = mem::VirtualFromPhysical(kernel::R32(header + kPaletteData));
     uint32_t size_code = kernel::R32(header + kPaletteCommon) >> kPaletteSizeShift;
     size_t bytes = (std::size(palette.colours) >> size_code) * sizeof(uint32_t);
+    trace::Read(palette.va, uint32_t(bytes));
     std::memcpy(palette.colours, kernel::HostPtr(palette.va), bytes);
     palette.hash = Hash(palette.colours, sizeof(palette.colours));
 }
@@ -1920,6 +1949,7 @@ ID3D12Resource* D3D12Backend::BindGuestTexture(const State& s, int stage, const 
             g_perf.texups++;
             g_perf.texup_bytes += total;
             tx.sig = sig;
+            trace::Read(d.data, total);
             UploadTexture(tx, d, fi, p, colours, same);
             tx.pack_gen = 0;
         }
@@ -2021,8 +2051,7 @@ ID3D12Resource* D3D12Backend::BindTexture(const State& s, int stage, DrawTexture
             auto lt = targets_.find(live);
             if (lt != targets_.end()) hit = &lt->second;
         }
-    } else if (!replay_ && hit && as_target && !hit->depth && hit->frame_drawn != frame_ &&
-               app::Get().frame_interpolation) {
+    } else if (!replay_ && hit && as_target && !hit->depth && hit->frame_drawn != frame_ && interp_) {
         // the title's frame reads a target it has not drawn yet: an earlier frame's picture, kept for its replays
         Target& in = inputs_next_[key];
         if (in.frame_drawn != frame_) {
@@ -2827,7 +2856,7 @@ void D3D12Backend::DrawGeometry(const Assembled& a) {
             std::memcpy(ib.cpu, a.index_src, ibytes);
             ibv = {ib.gpu, ibytes, a.index16 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT};
         }
-        if (!replay_ && app::Get().frame_interpolation) {
+        if (!replay_ && interp_) {
             if (kept_next_.size() <= draw_at_) kept_next_.resize(draw_at_ + 1);
             KeptDraw& kd = kept_next_[draw_at_];
             kd.valid = true;
@@ -3585,7 +3614,8 @@ void D3D12Backend::DrawFrame(Target* t, uint32_t bi) {
     cl_->OMSetRenderTargets(1, &rh, FALSE, nullptr);
     bound_rt_ = bound_ds_ = nullptr;
     if (t) BlitFrame(*t);
-    RenderUi();
+    if (sink_) CopyShown(bi, bs);
+    if (!trace::g_play) RenderUi();
     Transition(bb_[bi].Get(), bs, D3D12_RESOURCE_STATE_PRESENT);
 }
 
@@ -3700,6 +3730,7 @@ void D3D12Backend::ShowReplay(const Surface& front) {
     Transition(lut_.Get(), lut_state_, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     DrawFrame(t, swap_->GetCurrentBackBufferIndex());
     Submit(false);
+    if (sink_) PollShown();
     bool vsync = app::Get().vsync;
     auto perf_swap = PerfClock::now();
     swap_->Present(vsync ? 1 : 0, !vsync && tearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
@@ -3758,6 +3789,7 @@ void D3D12Backend::PresentFrame(const Surface& front, bool show) {
     if (show) DrawFrame(t, swap_->GetCurrentBackBufferIndex());
     else if (t) Hold(*t);
     Submit(false);
+    if (sink_) PollShown();
     present_fence_[presents_ % (kFrames + 1)].store(fence_value_);
     DeliverReports();
     if (show) {
@@ -3843,6 +3875,7 @@ void D3D12Backend::Sync(uint32_t data, uint32_t) {
     uint32_t pitch = GuestPitch(t.gw);
     uint8_t* guest = static_cast<uint8_t*>(kernel::HostPtr(data));
     for (uint32_t y = 0; y < t.gh; y++) std::memcpy(guest + size_t(y) * pitch, &px[size_t(y) * t.gw * 4], t.gw * 4);
+    trace::Wrote(data, pitch * t.gh);
     t.read = std::move(px);
     t.drawn = false;
     t.sig = MemSig(t.data, t.bytes);
@@ -4085,6 +4118,106 @@ void D3D12Backend::Capture(Target& t, const char* tag, float mul) {
     char name[32];
     snprintf(name, sizeof(name), "%04u_%s_%08X", cap_i_, tag, t.data);
     CapSave({.res = t.res.Get(), .state = &t.state, .fmt = t.fmt, .w = t.gw, .h = t.gh, .mul = mul}, name);
+}
+
+// a recording's start: nothing the frames before it left, so its playback starts alike
+void D3D12Backend::TraceReset() {
+    Flush();
+    for (auto& f : frames_) {
+        if (f.fence) WaitFence(f.fence);
+    }
+    for (auto& [key, tg] : targets_) (tg.depth ? free_dsv_ : free_rtv_).push_back(tg.view);
+    targets_.clear();
+    textures_.clear();
+    inputs_.clear();
+    inputs_next_.clear();
+    kept_.clear();
+    kept_next_.clear();
+    held_ = Target{};
+    target_used_.clear();
+    recent_used_ = {};
+    {
+        std::lock_guard lock(late_lock_);
+        late_.clear();
+    }
+    if (ext_) ext_->Reset(*this);
+    bound_rt_ = bound_ds_ = nullptr;
+    DrainFrames();
+    shown_index_ = 0;
+}
+
+void D3D12Backend::TraceCounters(uint64_t* c, bool set) {
+    if (set) {
+        presents_ = c[0];
+        presents_seen_.store(presents_);
+        frame_ = c[1];
+    } else {
+        c[0] = presents_;
+        c[1] = frame_;
+        c[2] = guest_w_;
+        c[3] = guest_h_;
+    }
+}
+
+// the back buffer as BlitFrame left it, into the next readback slot
+void D3D12Backend::CopyShown(uint32_t bi, D3D12_RESOURCE_STATES& bs) {
+    ShownCopy& c = shown_copies_[shown_next_];
+    if (c.busy) {
+        WaitFence(c.fence);
+        DeliverShown(c);
+    }
+    D3D12_RESOURCE_DESC rd = bb_[bi]->GetDesc();
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp;
+    UINT rows;
+    UINT64 row_size, bytes;
+    dev_->GetCopyableFootprints(&rd, 0, 1, 0, &fp, &rows, &row_size, &bytes);
+    if (!c.rb || c.bytes < bytes) {
+        c.rb.Reset();
+        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_READBACK};
+        D3D12_RESOURCE_DESC bd = BufferDesc(bytes);
+        if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                 nullptr, IID_PPV_ARGS(&c.rb))))
+            return;
+        c.bytes = bytes;
+    }
+    Transition(bb_[bi].Get(), bs, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    D3D12_TEXTURE_COPY_LOCATION dl{c.rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+    dl.PlacedFootprint = fp;
+    D3D12_TEXTURE_COPY_LOCATION sl{bb_[bi].Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    cl_->CopyTextureRegion(&dl, 0, 0, 0, &sl, nullptr);
+    Transition(bb_[bi].Get(), bs, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    c.fence = fence_value_ + 1;  // the next Submit carries it
+    c.index = shown_index_++;
+    c.w = uint32_t(rd.Width);
+    c.h = rd.Height;
+    c.pitch = fp.Footprint.RowPitch;
+    c.busy = true;
+    shown_next_ = (shown_next_ + 1) % uint32_t(shown_copies_.size());
+}
+
+void D3D12Backend::DeliverShown(ShownCopy& c) {
+    c.busy = false;
+    uint8_t* p = nullptr;
+    D3D12_RANGE rr{0, size_t(c.bytes)};
+    if (FAILED(c.rb->Map(0, &rr, reinterpret_cast<void**>(&p)))) return;
+    if (sink_) sink_->Shown(c.index, p, c.w, c.h, c.pitch);
+    D3D12_RANGE none{0, 0};
+    c.rb->Unmap(0, &none);
+}
+
+// the copies the GPU is done with, oldest first
+void D3D12Backend::PollShown() {
+    uint64_t done = fence_->GetCompletedValue();
+    for (uint32_t i = 0; i < shown_copies_.size(); i++) {
+        ShownCopy& c = shown_copies_[(shown_next_ + i) % shown_copies_.size()];
+        if (c.busy && c.fence <= done) DeliverShown(c);
+    }
+}
+
+void D3D12Backend::DrainFrames() {
+    if (!sink_) return;
+    Flush();
+    PollShown();
 }
 
 void D3D12Backend::SetGamma(const uint8_t* ramp) {

@@ -24,8 +24,10 @@
 #include "core/input.h"
 #include "core/log.h"
 #include "gpu/backend.h"
+#include "gpu/trace.h"
 #include "image_symbols.h"
 #include "kernel/kernel.h"
+#include "kernel/memory.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
@@ -164,6 +166,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case WM_KEYDOWN:
             if (wp == VK_F3) DumpThreads();
+            if (wp == VK_F4 && !(lp & (1 << 30))) gpu::trace::g_toggle = true;  // not on key repeat
             return 0;
         case WM_ACTIVATE:
             if (LOWORD(wp) == WA_INACTIVE) {
@@ -284,6 +287,45 @@ void Pace() {
     while (clock::now() < next) std::this_thread::yield();
 }
 
+// XBE_TRACE_PLAY: a GPU trace played back without the game, in a window of the recording's size
+int PlayTrace(HINSTANCE inst, const wchar_t* path) {
+    gpu::trace::Reader probe;
+    if (!probe.Open(path)) {
+        LOGE("trace: could not read %ls", path);
+        return 1;
+    }
+    const gpu::trace::Header h = probe.header();
+    Settings& s = Get();  // as recorded, and not saved
+    s.width = h.output_w;
+    s.height = h.output_h;
+    s.render_percent = h.render_percent;
+    s.aniso = h.aniso;
+    s.vsync = false;
+    s.custom_textures = false;
+    s.dump_textures = false;
+    s.frame_interpolation = h.interp != 0;
+    SetConsoleRefresh(h.console_hz);
+    if (!mem::Init()) return 1;
+    kernel::g_base = mem::Base();
+    WNDCLASSEXW wc{sizeof(wc)};
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = inst;
+    wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+    wc.lpszClassName = kGame.name;
+    RegisterClassExW(&wc);
+    g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"GPU trace", WS_POPUP | WS_VISIBLE, 0, 0, int(h.window_w),
+                             int(h.window_h), nullptr, nullptr, inst, nullptr);
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGui::GetIO().IniFilename = nullptr;
+    ImGui_ImplWin32_Init(g_hwnd);
+    auto backend = gpu::CreateBackend();
+    if (!backend->Init(h.guest_w, h.guest_h)) return 1;
+    int code = gpu::PlayTrace(std::move(backend), path);
+    logx::Flush();
+    return code;
+}
+
 }  // namespace app
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
@@ -298,6 +340,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     logx::Init((app::ExeDir() / "logs").string(), log, relaunched);
     app::Load();
     if (app::kGame.init) app::kGame.init();
+    if (const wchar_t* trace = _wgetenv(L"XBE_TRACE_PLAY"); trace && *trace) {
+        int code = app::PlayTrace(inst, trace);
+        TerminateProcess(GetCurrentProcess(), UINT(code));  // nothing of the game's to shut down
+    }
     if (relaunched && !logx::kVerbose) LOGR("Relaunched: %s", IMAGE_XBE);
     else app::LogSystem();
 

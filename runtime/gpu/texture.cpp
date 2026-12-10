@@ -8,6 +8,7 @@
 #include <unordered_map>
 
 #include "core/log.h"
+#include "gpu/trace.h"
 #include "kernel/kernel.h"
 
 namespace gpu {
@@ -439,9 +440,11 @@ void MarkDirty(uint32_t res) {
 }
 
 uint64_t DirtyEpoch(uint32_t data) {
-    std::lock_guard<std::mutex> lock(g_dirty_lock);
-    auto it = g_dirty.find(data);
-    return it == g_dirty.end() ? 0 : it->second;
+    return trace::Oracle(trace::kDirtyEpoch, data, [&] {
+        std::lock_guard<std::mutex> lock(g_dirty_lock);
+        auto it = g_dirty.find(data);
+        return it == g_dirty.end() ? uint64_t(0) : it->second;
+    });
 }
 
 bool CopySurfaceMemory(const Surface& src, const Surface& dst, uint32_t count, uint32_t rects, uint32_t points) {
@@ -459,6 +462,8 @@ bool CopySurfaceMemory(const Surface& src, const Surface& dst, uint32_t count, u
         if (block) return d.data + (y * ((d.width + 3) / 4) + x) * bpp;
         return d.data + (d.linear ? y * d.pitch + x * bpp : (Deposit(x, mx) | Deposit(y, my)) * bpp);
     };
+    trace::Read(a.data, TotalSize(a));
+    trace::Read(b.data, TotalSize(b));  // the bytes the copy leaves alone
     int32_t aw = int32_t((a.width + u - 1) / u), ah = int32_t((a.height + u - 1) / u);
     int32_t bw = int32_t((b.width + u - 1) / u), bh = int32_t((b.height + u - 1) / u);
     uint32_t n = count && rects ? count : 1;
@@ -487,6 +492,7 @@ bool CopySurfaceMemory(const Surface& src, const Surface& dst, uint32_t count, u
                             kernel::HostPtr(addr(a, ax, ay, uint32_t(x), uint32_t(y))), bpp);
             }
     }
+    trace::Wrote(b.data, TotalSize(b));
     MarkDirty(dst.header);
     return true;
 }
