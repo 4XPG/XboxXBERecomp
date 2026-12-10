@@ -752,6 +752,70 @@ bool SeparableClipDepth(const std::vector<uint32_t>& prog) {
     return z == 1 && w == 1;
 }
 
+// The constants oPos is computed from, traced back from its writes through the temporaries, lane by lane per register;
+// none when a0 picks one there (all of them may then).
+std::bitset<192> PositionConstants(const std::vector<uint32_t>& prog) {
+    std::vector<size_t> at;
+    for (size_t n = 0; n + 4 <= prog.size(); n += 4) {
+        at.push_back(n);
+        if (prog[n + 3] & 1) break;  // last instruction
+    }
+    constexpr uint32_t kA0 = 13;
+    uint32_t need[14] = {};  // lanes still to account for: R0..R11, R12 (oPos), a0
+    need[12] = 0xF;
+    std::bitset<192> rows;
+    for (size_t j = at.size(); j-- > 0;) {
+        Tok k{&prog[at[j]]};
+        uint32_t mac = k.f(1, 21, 4), ilu = k.f(1, 25, 3);
+        if (!mac && !ilu) continue;
+        uint32_t r = k.f(3, 20, 4);
+        // what each unit writes that is still needed, those lanes then accounted for
+        auto take = [&](uint32_t reg, uint32_t lanes) {
+            if (reg > kA0 || !(need[reg] & lanes)) return false;
+            need[reg] &= ~lanes;
+            return true;
+        };
+        bool mac_used = false, ilu_used = false;
+        if (mac == kMacArl) {
+            mac_used = take(kA0, 0xF);
+        } else if (mac) {
+            uint32_t m = ilu && r == 1 ? 0 : k.f(3, 24, 4);
+            if (m && r <= 12) mac_used = take(r, m);
+        }
+        if (ilu) {
+            uint32_t m = k.f(3, 16, 4), ir = mac ? 1 : r;
+            if (m && ir <= 12) ilu_used = take(ir, m);
+        }
+        uint32_t omask = k.f(3, 12, 4);
+        if (omask && k.f(3, 11, 1) && (k.f(3, 3, 8) & 0xF) == 0) {  // the output oPos
+            bool use_ilu = k.f(3, 2, 1) == 1;
+            bool hit = need[12] & omask;  // oPos lanes are written once each, by a temp write or here
+            if (hit && use_ilu && ilu) ilu_used = true;
+            if (hit && !use_ilu && mac && mac != kMacArl) mac_used = true;
+        }
+        if (!mac_used && !ilu_used) continue;
+        // the operands the used units read: MAC mov a, mul a b, add a c, mad a b c, the rest a b, arl a; ILU c
+        bool ops[3] = {false, false, false};
+        if (mac_used) {
+            ops[0] = true;
+            ops[1] = mac == 2 || mac == 4 || (mac >= 5 && mac <= 12);
+            ops[2] = mac == 3 || mac == 4;
+        }
+        if (ilu_used) ops[2] = true;
+        const uint32_t mux[3] = {k.f(2, 26, 2), k.f(2, 11, 2), k.f(3, 28, 2)};
+        const uint32_t reg[3] = {k.f(2, 28, 4), k.f(2, 13, 4), k.f(2, 0, 2) << 2 | k.f(3, 30, 2)};
+        for (int i = 0; i < 3; i++) {
+            if (!ops[i]) continue;
+            if (mux[i] == 1 && reg[i] <= 12) need[reg[i]] = 0xF;
+            if (mux[i] != kMuxConstant) continue;
+            if (k.f(3, 1, 1)) return {};  // through a0: any constant
+            uint32_t c = k.f(1, 13, 8);
+            if (c < 192) rows.set(c);
+        }
+    }
+    return rows;
+}
+
 // at the dp4 or dph of clip z or w, the epilogue's copy of its vector and row
 std::string ClipSnapshot(const Tok& k, const std::string& a, const std::string& b) {
     PosLanes p = WrittenPosLanes(k);

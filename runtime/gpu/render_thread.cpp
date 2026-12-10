@@ -27,6 +27,7 @@
 #include "core/diag.h"
 #include "core/log.h"
 #include "gpu/backend.h"
+#include "gpu/shaders.h"
 #include "gpu/simple_dirty.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
@@ -521,6 +522,7 @@ private:
         uint64_t loose = 0;  // the key without textures and count: an animated texture, a level of detail
         uint64_t ident = 0;  // the key with the vertex and index data it reads: this part of this mesh
         bool prog = false;   // a vertex program: it reads its constants, the fixed function its transforms
+        const std::bitset<192>* pos = nullptr;  // a program's constants its oPos comes from, null when not known
         int32_t match = -1;  // the frame before's draw this one continues
         std::array<std::array<float, 4>, 192> vsc{};
         std::array<std::array<float, 16>, 3> xf{};  // view, projection, world
@@ -610,6 +612,13 @@ private:
         mix(state_.base_vertex);
         d.ident = h;
         d.prog = (state_.vs_handle & 1) && state_.vs && !state_.vs->program.empty();
+        if (d.prog) {
+            // the backend's key for the program, made the same way when it has not drawn it yet
+            if (!state_.vs->hash) state_.vs->hash = Hash(state_.vs->program.data(), state_.vs->program.size() * 4) | 1;
+            auto [it, made] = pos_rows_.try_emplace(state_.vs->hash);
+            if (made) it->second = PositionConstants(state_.vs->program);
+            if (it->second.any()) d.pos = &it->second;
+        }
         d.vsc = state_.vsc;
         for (int i = 0; i < 3; i++) d.xf[i] = state_.transforms[kXf[i]];
     }
@@ -686,9 +695,14 @@ private:
             }
             return;
         }
+        // A program's draws are weighed by the constants its position comes from. The others can be large and differ
+        // from copy to copy without saying where it is: the aircraft program's shadow projection (c16..c19) and c24
+        // spread over thousands between the missiles on one wing, and jump as the aircraft turns, so they decided
+        // which missile continued which, and the missiles traded places in the in-between frames.
         const DrawRec& first = shown_.draws[size_t(from[0])];
         rows_.clear();
         for (size_t r = FirstRow(first); r < EndRow(first); r++) {
+            if (first.pos && !first.pos->test(r)) continue;
             const float* a = Row(first, r);
             auto differs = [&](const DrawRec& d) { return std::memcmp(Row(d, r), a, 16) != 0; };
             bool varies = false;
@@ -866,6 +880,7 @@ private:
     Clock::time_point next_show_{};
     std::unordered_map<uint64_t, std::pair<std::vector<int32_t>, std::vector<int32_t>>> groups_;  // Round's
     std::vector<size_t> rows_;  // Pair's
+    std::unordered_map<uint64_t, std::bitset<192>> pos_rows_;  // PositionConstants by program hash
     std::vector<float> shift_;
     std::vector<std::pair<float, std::pair<int32_t, int32_t>>> pairs_;
     static constexpr size_t kNearest = 4096;  // the most pairs Pair weighs in a group
