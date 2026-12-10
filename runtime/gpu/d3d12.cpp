@@ -3194,8 +3194,10 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     }
     // the CPU inset owns single-stage sprites; a dual-stage draw (an animated multiplier window on
     // stage 1) samples exactly as written, with no pull on either stage
+    // a texture left bound past fixed function's first disabled stage is not sampled, and does not count
     int eligible = 0, eligible_stage = -1;
     for (int i = 0; i < 4; i++) {
+        if (!s.ps && s.tss[size_t(i)][kTssColorOp] <= kTopDisable) break;
         const TexInfo& t = stages.info[i];
         if (t.kind == kTex2D && !t.shadow && !(t.flags & (kTexTarget | kTexWide)) && s.textures[i]) {
             eligible++;
