@@ -911,6 +911,11 @@ private:
         auto period = nanoseconds(1000000000ull / (monitor ? monitor : 60));
         auto now = Clock::now();
         next_show_ = std::max(next_show_ + period, now);
+        // a refresh without a new frame, rather than a backlog the title's frames wait behind
+        if (inner_->ShowBehind()) {
+            StatsNow(now).skipped++;
+            return;
+        }
         float t = std::clamp(duration<float>(now - shown_.at).count() * float(console), 0.0f, 1.0f);
         ShowAt(t);
         Stats& st = StatsNow(now);
@@ -999,9 +1004,9 @@ private:
                  key, st == &stats_last_ ? "2 s before," : "since,", w[0] / 1e6, w[1] / 1e6, w[2] / 1e6, w[3] / 1e6,
                  w[4] / 1e6, w[5] / 1e6);
             uint32_t n = std::max<uint32_t>(st->shows, 1);
-            LOGR("%s: %s in-between frames %u, title frames %u, gap %.1f..%.1f ms, %.2f ms each (at most %.2f); a "
-                 "frame's draws %.1f, paired %.1f, blended %.1f",
-                 key, st == &stats_last_ ? "2 s before," : "since,", st->shows, st->frames,
+            LOGR("%s: %s in-between frames %u (%u skipped, the GPU behind), title frames %u, gap %.1f..%.1f ms, %.2f ms "
+                 "each (at most %.2f); a frame's draws %.1f, paired %.1f, blended %.1f",
+                 key, st == &stats_last_ ? "2 s before," : "since,", st->shows, st->skipped, st->frames,
                  st->frames ? st->gap_min : 0.0, st->gap_max, st->show_ms / n, st->show_ms_max, double(st->draws) / n,
                  double(st->paired) / n, double(st->blended) / n);
         }
@@ -1319,7 +1324,7 @@ private:
     Clock::time_point next_show_{};
     // diagnosis (F5, F6): the in-between frames and the title frames they come between, in windows of 2 s
     struct Stats {
-        uint32_t shows = 0, frames = 0;
+        uint32_t shows = 0, frames = 0, skipped = 0;
         double gap_min = 1e9, gap_max = 0, show_ms = 0, show_ms_max = 0;
         uint64_t draws = 0, paired = 0, blended = 0;
         uint64_t title_wait[size_t(WaitFor::Count)] = {};  // the title thread waiting for the render thread, ns

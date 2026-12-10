@@ -471,6 +471,7 @@ public:
     void EndFrame(const Surface& front) override;
     void SetReplay(bool on) override;
     void ShowReplay(const Surface& front) override;
+    bool ShowBehind() override { return fence_->GetCompletedValue() < show_fence_[shows_ % 2]; }
     void WaitGpuFrame(uint64_t n) override;
     void Sync(uint32_t data, uint32_t size) override;
     void SyncLate(uint32_t data) override;
@@ -857,6 +858,11 @@ private:
     std::unordered_map<uint32_t, Late> late_;
     std::mutex late_lock_;                      // DeliverLate runs on the title's thread
     std::atomic<uint64_t> presents_seen_{0};    // presents_ for DeliverLate
+    // The last two in-between frames' fences. Drawn at the display's rate, a backlog of them stays: the GPU finishes
+    // one a refresh as the display gives back its buffer, and as many come. After the user brought up Windows' window
+    // previews, 10 to 16 submissions waited, a title frame's among them, which the title waits for before its next
+    // present: it ran at 25 to 40 frames a second and the menus flickered, until a pause let the GPU catch up.
+    uint64_t show_fence_[2] = {}, shows_ = 0;
     std::atomic<uint64_t> present_fence_[kFrames + 1] = {};  // by presents_, for WaitGpuFrame
     Assembled asm_;  // kept between draws for its buffers
     // visibility tests: an occlusion query per counted draw, summed into report memory once the GPU is done
@@ -3763,6 +3769,7 @@ void D3D12Backend::ShowReplay(const Surface& front) {
     Transition(lut_.Get(), lut_state_, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     DrawFrame(t, swap_->GetCurrentBackBufferIndex());
     Submit(false);
+    show_fence_[shows_++ % 2] = fence_value_;
     {
         uint64_t behind = fence_value_ - fence_->GetCompletedValue();
         interp_now_.behind += behind;

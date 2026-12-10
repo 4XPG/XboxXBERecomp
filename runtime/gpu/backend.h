@@ -35,6 +35,8 @@ public:
     virtual void EndFrame(const Surface& front) { Present(front); }
     virtual void SetReplay(bool) {}
     virtual void ShowReplay(const Surface&) {}
+    // the GPU has not finished the in-between frame before the last one shown: the next one waits
+    virtual bool ShowBehind() { return false; }
     // the CPU is about to touch this resource's memory: write GPU results back first
     virtual void Sync(uint32_t data_va, uint32_t size) = 0;
     // a lock that does not wait for the GPU (NOOVERWRITE): a result a frame or two old is what the console gives too
