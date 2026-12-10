@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <bit>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
@@ -522,7 +523,8 @@ private:
         uint64_t loose = 0;  // the key without textures and count: an animated texture, a level of detail
         uint64_t ident = 0;  // the key with the vertex and index data it reads: this part of this mesh
         bool prog = false;   // a vertex program: it reads its constants, the fixed function its transforms
-        const std::bitset<192>* pos = nullptr;  // a program's constants its oPos comes from, null when not known
+        // a program's constants its oPos comes from, the lanes of each read (x 8 .. w 1); null when not known
+        const std::array<uint8_t, 192>* pos = nullptr;
         int32_t match = -1;  // the frame before's draw this one continues
         std::array<std::array<float, 4>, 192> vsc{};
         std::array<std::array<float, 16>, 3> xf{};  // view, projection, world
@@ -617,7 +619,7 @@ private:
             if (!state_.vs->hash) state_.vs->hash = Hash(state_.vs->program.data(), state_.vs->program.size() * 4) | 1;
             auto [it, made] = pos_rows_.try_emplace(state_.vs->hash);
             if (made) it->second = PositionConstants(state_.vs->program);
-            if (it->second.any()) d.pos = &it->second;
+            if (std::any_of(it->second.begin(), it->second.end(), [](uint8_t l) { return l != 0; })) d.pos = &it->second;
         }
         d.vsc = state_.vsc;
         for (int i = 0; i < 3; i++) d.xf[i] = state_.transforms[kXf[i]];
@@ -695,42 +697,61 @@ private:
             }
             return;
         }
-        // A program's draws are weighed by the constants its position comes from. The others can be large and differ
-        // from copy to copy without saying where it is: the aircraft program's shadow projection (c16..c19) and c24
-        // spread over thousands between the missiles on one wing, and jump as the aircraft turns, so they decided
-        // which missile continued which, and the missiles traded places in the in-between frames.
+        // A program's draws are weighed by the constant lanes its position comes from. The others can be large and
+        // differ from copy to copy without saying where it is: the aircraft program's shadow projection (c16..c19) and
+        // c24 spread over thousands between the missiles on one wing, and jump as the aircraft turns, so they decided
+        // which missile continued which, and the missiles traded places in the in-between frames. A lane the program
+        // does not read can hold anything: c25.w of one of the AV-8B's bombs was -3.7e19, which made every distance
+        // in its group the same, and the bombs moved one pylon over.
         const DrawRec& first = shown_.draws[size_t(from[0])];
         rows_.clear();
+        row_lanes_.clear();
         for (size_t r = FirstRow(first); r < EndRow(first); r++) {
-            if (first.pos && !first.pos->test(r)) continue;
+            uint8_t lanes = first.pos ? (r < 192 ? (*first.pos)[r] : 0) : 0xF;
+            if (!lanes) continue;
             const float* a = Row(first, r);
-            auto differs = [&](const DrawRec& d) { return std::memcmp(Row(d, r), a, 16) != 0; };
+            auto differs = [&](const DrawRec& d) {
+                const float* b = Row(d, r);
+                for (int i = 0; i < 4; i++)
+                    if ((lanes & (8 >> i)) && std::memcmp(&a[i], &b[i], 4)) return true;
+                return false;
+            };
             bool varies = false;
             for (int32_t i : from) varies = varies || differs(shown_.draws[size_t(i)]);
             for (int32_t i : to) varies = varies || differs(rec_.draws[size_t(i)]);
-            if (varies) rows_.push_back(r);
+            if (varies) {
+                rows_.push_back(r);
+                row_lanes_.push_back(lanes);
+            }
         }
+        // the lanes compared: read by the position, and numbers (a NaN or infinity says nothing about where it is)
+        auto use = [&](size_t k, int i, float x) { return (row_lanes_[k] & (8 >> i)) && std::isfinite(x); };
         // As many draws as before: they moved together by about their mean's move (the parts of one aircraft), which
         // comes out before comparing, so they pair by where they are in the group, not by how near they came. Two
         // flames 1.4 apart on an aircraft that moves 2 a frame are each nearer the other's last place.
-        shift_.assign(rows_.size() * 4, 0.0f);
+        shift_.assign(rows_.size() * 4, 0.0);
         if (from.size() == to.size()) {
             for (size_t k = 0; k < rows_.size(); k++)
                 for (int i = 0; i < 4; i++) {
                     double m = 0;
-                    for (int32_t t : to) m += Row(rec_.draws[size_t(t)], rows_[k])[i];
-                    for (int32_t f : from) m -= Row(shown_.draws[size_t(f)], rows_[k])[i];
-                    shift_[k * 4 + size_t(i)] = float(m / double(to.size()));
+                    size_t n = 0;
+                    for (int32_t t : to)
+                        if (float v = Row(rec_.draws[size_t(t)], rows_[k])[i]; use(k, i, v)) m += v, n++;
+                    for (int32_t f : from)
+                        if (float v = Row(shown_.draws[size_t(f)], rows_[k])[i]; use(k, i, v)) m -= v, n++;
+                    // every copy's lane a number, or it says nothing of the group's move
+                    shift_[k * 4 + size_t(i)] = n == to.size() * 2 ? m / double(to.size()) : 0.0;
                 }
         }
         pairs_.clear();
         for (int32_t t : to)
             for (int32_t f : from) {
-                float d = 0;
+                double d = 0;
                 for (size_t k = 0; k < rows_.size(); k++) {
                     const float *x = Row(rec_.draws[size_t(t)], rows_[k]), *y = Row(shown_.draws[size_t(f)], rows_[k]);
                     for (int i = 0; i < 4; i++) {
-                        float v = x[i] - y[i] - shift_[k * 4 + size_t(i)];
+                        if (!use(k, i, x[i]) || !use(k, i, y[i])) continue;
+                        double v = double(x[i]) - double(y[i]) - shift_[k * 4 + size_t(i)];
                         d += v * v;
                     }
                 }
@@ -880,9 +901,10 @@ private:
     Clock::time_point next_show_{};
     std::unordered_map<uint64_t, std::pair<std::vector<int32_t>, std::vector<int32_t>>> groups_;  // Round's
     std::vector<size_t> rows_;  // Pair's
-    std::unordered_map<uint64_t, std::bitset<192>> pos_rows_;  // PositionConstants by program hash
-    std::vector<float> shift_;
-    std::vector<std::pair<float, std::pair<int32_t, int32_t>>> pairs_;
+    std::vector<uint8_t> row_lanes_;
+    std::unordered_map<uint64_t, std::array<uint8_t, 192>> pos_rows_;  // PositionConstants by program hash
+    std::vector<double> shift_;
+    std::vector<std::pair<double, std::pair<int32_t, int32_t>>> pairs_;
     static constexpr size_t kNearest = 4096;  // the most pairs Pair weighs in a group
     std::unordered_set<uint32_t> drawn_;  // the targets the title has drawn, by physical address
     static constexpr uint32_t kPhysMask = 0x1FFFFFFF;
