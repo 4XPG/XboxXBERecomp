@@ -520,6 +520,7 @@ private:
                     if (shown_.at != Clock::time_point{} || rec_.open) {
                         rec_ = shown_ = Frame{};
                         before_.clear();
+                        older_.clear();
                     }
                     inner_->Present(c.s1);
                 }
@@ -664,6 +665,7 @@ private:
         rec_.front = front;
         rec_.at = Clock::now();
         Match();
+        older_ = std::move(before_);
         before_ = std::move(shown_.draws);
         bool first = shown_.at == Clock::time_point{};
         shown_ = std::move(rec_);
@@ -815,10 +817,12 @@ private:
         return jumped * 2 <= moved;
     }
 
-    // a part (row) moved more than half its own size: a camera cut or a new effect, not motion
-    static bool Jumps(const float* a, const float* b) {
+    // a part (row) moved more than half its own size, in the lanes given (x 8 .. w 1): a camera cut or a new effect,
+    // not motion
+    static bool Jumps(const float* a, const float* b, uint8_t lanes = 0xF) {
         float d = 0, ma = 0, mb = 0;
         for (int i = 0; i < 4; i++) {
+            if (!(lanes & (8 >> i))) continue;
             d += (b[i] - a[i]) * (b[i] - a[i]);
             ma += a[i] * a[i];
             mb += b[i] * b[i];
@@ -826,29 +830,70 @@ private:
         return d > 0.25f * std::max(ma, mb) && d > 1e-6f;
     }
 
-    // s's transforms (this frame's) moved back toward from's by 1 - t; false when most of them jump, a cut
-    static bool Blend(State& s, bool prog, const DrawRec& from, float t) {
-        int moved = 0, jumped = 0;
-        auto count = [&](const float* a, const float* b) {
-            if (std::memcmp(a, b, 16) == 0) return;
-            moved++;
-            if (Jumps(a, b)) jumped++;
-        };
-        if (prog)
-            for (size_t i = 0; i < s.vsc.size(); i++) count(from.vsc[i].data(), s.vsc[i].data());
-        else
-            for (int x = 0; x < 3; x++)
-                for (int r = 0; r < 4; r++) count(&from.xf[x][r * 4], &s.transforms[kXf[x]][r * 4]);
-        if (!moved || jumped * 2 > moved) return false;
+    // a row moved on from a to b by about what it moved from older to a: steady motion, however far it went. A row
+    // whose largest lane passes through zero moves more than half its size without jumping: c17.z of the aircraft
+    // program's second matrix went -549, -359, -168, 24 a frame apart.
+    static bool Steady(const float* older, const float* a, const float* b, uint8_t lanes) {
+        float dv = 0, d = 0;
+        for (int i = 0; i < 4; i++) {
+            if (!(lanes & (8 >> i))) continue;
+            float now = b[i] - a[i], then = a[i] - older[i];
+            dv += (now - then) * (now - then);
+            d += now * now;
+        }
+        return dv <= 0.25f * d;
+    }
+
+    // a row jumped from a to b, and did not move as steadily the frame before (older, when known)
+    static bool Jumped(const float* older, const float* a, const float* b, uint8_t lanes = 0xF) {
+        return Jumps(a, b, lanes) && !(older && Steady(older, a, b, lanes));
+    }
+
+    // s's transforms (this frame's) moved back toward from's by 1 - t; false for a cut, drawn as the frame has it.
+    // older is the draw from continued, when known.
+    // - The rows the position comes from make one transform: one of them jumping is a cut, however many of the draw's
+    //   other rows (lights, fog, the shading's) moved on smoothly. Across the replay camera's cuts the F/A-18E's
+    //   c4..c6 jumped while c7 and the lights did not; most rows not jumping, the draw blended, the jumped rows stayed
+    //   at the new camera and the others went back toward the old, and its parts were drawn apart for a frame.
+    // - A row that jumps outside them stays as this frame has it; the others blend.
+    // - Without the position rows known, most of the rows that changed jumping is the cut.
+    static bool Blend(State& s, const DrawRec& d, const DrawRec& from, const DrawRec* older, float t) {
         auto blend = [&](const float* a, float* b) {
-            if (std::memcmp(a, b, 16) == 0 || Jumps(a, b)) return;
+            if (std::memcmp(a, b, 16) == 0) return false;
             for (int i = 0; i < 4; i++) b[i] = a[i] + (b[i] - a[i]) * t;
+            return true;
         };
-        if (prog)
-            for (size_t i = 0; i < s.vsc.size(); i++) blend(from.vsc[i].data(), s.vsc[i].data());
-        else
+        if (!d.prog) {
             for (int x = 0; x < 3; x++)
-                for (int r = 0; r < 4; r++) blend(&from.xf[x][r * 4], &s.transforms[kXf[x]][r * 4]);
+                for (int r = 0; r < 4; r++)
+                    if (Jumped(older ? &older->xf[x][r * 4] : nullptr, &from.xf[x][r * 4], &s.transforms[kXf[x]][r * 4]))
+                        return false;
+            bool moved = false;
+            for (int x = 0; x < 3; x++)
+                for (int r = 0; r < 4; r++) moved |= blend(&from.xf[x][r * 4], &s.transforms[kXf[x]][r * 4]);
+            return moved;
+        }
+        const size_t n = s.vsc.size();
+        auto jumped = [&](size_t i, uint8_t lanes) {
+            return Jumped(older ? older->vsc[i].data() : nullptr, from.vsc[i].data(), s.vsc[i].data(), lanes);
+        };
+        if (d.pos) {
+            for (size_t i = 0; i < n; i++)
+                if (uint8_t lanes = (*d.pos)[i]; lanes && jumped(i, lanes)) return false;
+            bool moved = false;
+            for (size_t i = 0; i < n; i++)
+                if ((*d.pos)[i] || !jumped(i, 0xF)) moved |= blend(from.vsc[i].data(), s.vsc[i].data());
+            return moved;
+        }
+        int moved = 0, jumps = 0;
+        for (size_t i = 0; i < n; i++) {
+            if (std::memcmp(from.vsc[i].data(), s.vsc[i].data(), 16) == 0) continue;
+            moved++;
+            jumps += jumped(i, 0xF);
+        }
+        if (!moved || jumps * 2 > moved) return false;
+        for (size_t i = 0; i < n; i++)
+            if (!jumped(i, 0xF)) blend(from.vsc[i].data(), s.vsc[i].data());
         return true;
     }
 
@@ -890,7 +935,11 @@ private:
                     if (d.match >= 0 && t < 1.0f) {
                         vsc = s.vsc;
                         for (int i = 0; i < 3; i++) xf[i] = s.transforms[kXf[i]];
-                        Blend(s, d.prog, before_[size_t(d.match)], t);
+                        const DrawRec& from = before_[size_t(d.match)];
+                        const DrawRec* older = from.match >= 0 && size_t(from.match) < older_.size()
+                                                   ? &older_[size_t(from.match)]
+                                                   : nullptr;
+                        Blend(s, d, from, older, t);
                         inner_->Draw(s, c.a, c.b, c.c, indices);
                         s.vsc = vsc;
                         for (int i = 0; i < 3; i++) s.transforms[kXf[i]] = xf[i];
@@ -1215,6 +1264,7 @@ private:
     bool interpolate_ = false;
     Frame rec_, shown_;            // the title's frame being run; the newest whole one, which replays draw
     std::vector<DrawRec> before_;  // the frame before shown_'s draws, what they move from
+    std::vector<DrawRec> older_;   // the frame before before_'s, what they moved from: how they were moving
     State replay_;
     Clock::time_point next_show_{};
     std::unordered_map<uint64_t, std::pair<std::vector<int32_t>, std::vector<int32_t>>> groups_;  // Round's
