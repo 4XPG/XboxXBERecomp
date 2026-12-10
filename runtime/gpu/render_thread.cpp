@@ -664,6 +664,13 @@ private:
     void KeepFrame(const Surface& front) {
         rec_.front = front;
         rec_.at = Clock::now();
+        if (shown_.at != Clock::time_point{}) {
+            double gap = std::chrono::duration<double, std::milli>(rec_.at - shown_.at).count();
+            Stats& st = StatsNow(rec_.at);
+            st.frames++;
+            st.gap_min = std::min(st.gap_min, gap);
+            st.gap_max = std::max(st.gap_max, gap);
+        }
         Match();
         older_ = std::move(before_);
         before_ = std::move(shown_.draws);
@@ -906,6 +913,10 @@ private:
         next_show_ = std::max(next_show_ + period, now);
         float t = std::clamp(duration<float>(now - shown_.at).count() * float(console), 0.0f, 1.0f);
         ShowAt(t);
+        Stats& st = StatsNow(now);
+        double ms = duration<double, std::milli>(Clock::now() - now).count();
+        st.show_ms += ms;
+        st.show_ms_max = std::max(st.show_ms_max, ms);
         if (trace::Recording()) {
             trace::Mark(-1);
             trace::Emit(trace::kShow, &t, sizeof(t));
@@ -914,6 +925,7 @@ private:
 
     // shown_ drawn again with its draws' transforms at t between before_'s (0) and its own (1)
     void ShowAt(float t) {
+        stats_now_.shows++;
         State& s = replay_;
         s = shown_.start;
         std::array<std::array<float, 4>, 192> vsc;
@@ -932,6 +944,8 @@ private:
                     const DrawRec& d = shown_.draws[di++];
                     s.simple[kMCountEnable >> 2] = 0;
                     const uint8_t* indices = c.d ? data : nullptr;
+                    stats_now_.draws++;
+                    if (d.match >= 0) stats_now_.paired++;
                     if (d.match >= 0 && t < 1.0f) {
                         vsc = s.vsc;
                         for (int i = 0; i < 3; i++) xf[i] = s.transforms[kXf[i]];
@@ -939,7 +953,7 @@ private:
                         const DrawRec* older = from.match >= 0 && size_t(from.match) < older_.size()
                                                    ? &older_[size_t(from.match)]
                                                    : nullptr;
-                        Blend(s, d, from, older, t);
+                        stats_now_.blended += Blend(s, d, from, older, t);
                         inner_->Draw(s, c.a, c.b, c.c, indices);
                         s.vsc = vsc;
                         for (int i = 0; i < 3; i++) s.transforms[kXf[i]] = xf[i];
@@ -976,6 +990,16 @@ private:
     // F5 / F6: half of what a trace's start clears each, to tell which half a fault that a recording's start clears
     // lives in
     void Reset(uint32_t what) {
+        const char* key = what & 1 ? "reset (F5)" : "reset (F6)";
+        for (const Stats* st : {&stats_last_, &stats_now_}) {
+            uint32_t n = std::max<uint32_t>(st->shows, 1);
+            LOGR("%s: %s in-between frames %u, title frames %u, gap %.1f..%.1f ms, %.2f ms each (at most %.2f); a "
+                 "frame's draws %.1f, paired %.1f, blended %.1f",
+                 key, st == &stats_last_ ? "2 s before," : "since,", st->shows, st->frames,
+                 st->frames ? st->gap_min : 0.0, st->gap_max, st->show_ms / n, st->show_ms_max, double(st->draws) / n,
+                 double(st->paired) / n, double(st->blended) / n);
+        }
+        inner_->LogInterpStats(key);
         if (what & 1) {
             LOGR("reset (F5): interpolation state, %zu draws shown, %zu before, %zu targets drawn, %zu key groups",
                  shown_.draws.size(), before_.size(), drawn_.size(), groups_.size());
@@ -1287,6 +1311,22 @@ private:
     std::vector<DrawRec> older_;   // the frame before before_'s, what they moved from: how they were moving
     State replay_;
     Clock::time_point next_show_{};
+    // diagnosis (F5, F6): the in-between frames and the title frames they come between, in windows of 2 s
+    struct Stats {
+        uint32_t shows = 0, frames = 0;
+        double gap_min = 1e9, gap_max = 0, show_ms = 0, show_ms_max = 0;
+        uint64_t draws = 0, paired = 0, blended = 0;
+    };
+    Stats stats_now_, stats_last_;
+    Clock::time_point stats_window_{};
+    Stats& StatsNow(Clock::time_point now) {
+        if (now - stats_window_ > std::chrono::seconds(2)) {
+            stats_last_ = stats_now_;
+            stats_now_ = {};
+            stats_window_ = now;
+        }
+        return stats_now_;
+    }
     std::unordered_map<uint64_t, std::pair<std::vector<int32_t>, std::vector<int32_t>>> groups_;  // Round's
     std::vector<size_t> rows_;  // Pair's
     std::vector<uint8_t> row_lanes_;

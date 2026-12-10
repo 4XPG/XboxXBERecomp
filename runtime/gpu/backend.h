@@ -62,6 +62,8 @@ public:
     // GPU traces (gpu/trace.h): a recording starts from nothing kept, targets, textures and the frames kept for
     // replays, so its playback starts the same; counters[2] are the present and frame counts, read or set
     virtual void TraceReset() {}
+    // diagnosis (F5, F6): what the in-between frames drew with over the last seconds, logged
+    virtual void LogInterpStats(const char*) {}
     virtual void TraceCounters(uint64_t* /*counters*/, bool /*set*/) {}
     // the render thread's interpolation switch, which the title's frames keep their reads and geometry by
     virtual void SetInterpolation(bool) {}

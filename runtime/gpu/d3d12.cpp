@@ -496,6 +496,7 @@ public:
     uint64_t Presents() const override { return presents_; }
 
     void TraceReset() override;
+    void LogInterpStats(const char* why) override;
     void TraceCounters(uint64_t* counters, bool set) override;
     void SetInterpolation(bool on) override { interp_ = on; }
     void SetFrameSink(FrameSink* sink) override { sink_ = sink; }
@@ -621,7 +622,15 @@ private:
     };
     std::vector<KeptDraw> kept_, kept_next_;  // the replayed frame's draws, the frame the title is drawing
     uint32_t live_draws_ = 0, replay_draws_ = 0, draw_at_ = 0;
-    const KeptDraw* Kept(const Assembled& a) const;
+    // why not: 0 the title frame had fewer draws, 1 it did not draw this one, 2 its uploads were let go, 3 laid out
+    // otherwise
+    const KeptDraw* Kept(const Assembled& a, int& why) const;
+    // diagnosis (F5, F6): the in-between frames' draws and the geometry they took, in windows of 2 s
+    struct InterpStats {
+        uint64_t shows = 0, draws = 0, kept = 0, miss[4] = {};
+    };
+    InterpStats interp_now_, interp_last_;
+    std::chrono::steady_clock::time_point interp_window_{};
     // visibility tests
     bool EnsureQueries();
     uint32_t BeginCountedDraw(const State& s);
@@ -2829,10 +2838,16 @@ void D3D12Backend::UploadVertexBuffers(const Assembled& a, D3D12_VERTEX_BUFFER_V
 }
 
 // the replayed draw's geometry as its title frame uploaded it, when that is still there and laid out alike
-const D3D12Backend::KeptDraw* D3D12Backend::Kept(const Assembled& a) const {
+const D3D12Backend::KeptDraw* D3D12Backend::Kept(const Assembled& a, int& why) const {
+    why = 0;
     if (draw_at_ >= kept_.size()) return nullptr;
     const KeptDraw& k = kept_[draw_at_];
-    if (!k.valid || frames_[k.slot].resets != k.resets || k.buffers != a.buffer_count) return nullptr;
+    why = 1;
+    if (!k.valid) return nullptr;
+    why = 2;
+    if (frames_[k.slot].resets != k.resets) return nullptr;
+    why = 3;
+    if (k.buffers != a.buffer_count) return nullptr;
     for (uint32_t i = 0; i < a.buffer_count; i++)
         if (k.vbv[i].SizeInBytes != a.buffers[i].bytes || k.vbv[i].StrideInBytes != a.buffers[i].stride) return nullptr;
     uint32_t ibytes = a.index_count * (a.index16 ? 2 : 4);
@@ -2844,7 +2859,13 @@ const D3D12Backend::KeptDraw* D3D12Backend::Kept(const Assembled& a) const {
 void D3D12Backend::DrawGeometry(const Assembled& a) {
     D3D12_VERTEX_BUFFER_VIEW vbv[16];
     D3D12_INDEX_BUFFER_VIEW ibv{};
-    const KeptDraw* k = replay_ ? Kept(a) : nullptr;
+    int why = 0;
+    const KeptDraw* k = replay_ ? Kept(a, why) : nullptr;
+    if (replay_) {
+        interp_now_.draws++;
+        if (k) interp_now_.kept++;
+        else interp_now_.miss[why]++;
+    }
     if (k) {
         std::copy(k->vbv, k->vbv + a.buffer_count, vbv);
         ibv = k->ibv;
@@ -3717,6 +3738,12 @@ void D3D12Backend::SetReplay(bool on) {
 // the replayed frame between the title's: shown, then recording goes on in the same frame's allocator
 void D3D12Backend::ShowReplay(const Surface& front) {
     PerfScope perf_present{g_perf.present};
+    if (auto now = std::chrono::steady_clock::now(); now - interp_window_ > std::chrono::seconds(2)) {
+        interp_last_ = interp_now_;
+        interp_now_ = {};
+        interp_window_ = now;
+    }
+    interp_now_.shows++;
     ResizeSwap();
     // the replay's front buffer when it drew the whole frame, else the title's frame as it ended
     Target* t = nullptr;
@@ -4121,6 +4148,16 @@ void D3D12Backend::Capture(Target& t, const char* tag, float mul) {
 }
 
 // a recording's start: nothing the frames before it left, so its playback starts alike
+void D3D12Backend::LogInterpStats(const char* why) {
+    for (const InterpStats* s : {&interp_last_, &interp_now_}) {
+        LOGR("%s: %s in-between frames %llu, draws %llu: kept geometry %llu; not: fewer title draws %llu, not drawn "
+             "live %llu, uploads let go %llu, laid out otherwise %llu",
+             why, s == &interp_last_ ? "2 s before," : "since,", (unsigned long long)s->shows,
+             (unsigned long long)s->draws, (unsigned long long)s->kept, (unsigned long long)s->miss[0],
+             (unsigned long long)s->miss[1], (unsigned long long)s->miss[2], (unsigned long long)s->miss[3]);
+    }
+}
+
 void D3D12Backend::TraceReset() {
     Flush();
     for (auto& f : frames_) {
