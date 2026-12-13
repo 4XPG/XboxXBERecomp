@@ -574,6 +574,7 @@ private:
         std::vector<DrawRec> draws;
         Surface front;
         Clock::time_point at{};  // when the title presented it; zero for none
+        Clock::time_point steady{};  // the same on the steady clock: a console period after the last, eased toward at
         bool open = false;
     };
     static constexpr uint32_t kXf[3] = {2, 3, 256};  // D3DTS_VIEW, D3DTS_PROJECTION, D3DTS_WORLD
@@ -672,6 +673,7 @@ private:
             st.gap_max = std::max(st.gap_max, gap);
         }
         Match();
+        SteadyClock(rec_);
         older_ = std::move(before_);
         before_ = std::move(shown_.draws);
         bool first = shown_.at == Clock::time_point{};
@@ -915,19 +917,43 @@ private:
         return true;
     }
 
+    // The steady clock: each title frame a console period after the last, eased an eighth of the way toward when it
+    // really came, so the jitter of its arrival (a millisecond or two) does not reach the in-between frames' t. A
+    // frame more than a period off (a stall, a load, the first) sets the clock to its arrival.
+    void SteadyClock(Frame& f) {
+        using namespace std::chrono;
+        uint32_t console = app::ConsoleRefresh();
+        auto period = nanoseconds(1000000000ull / (console ? console : 60));
+        if (steady_at_ == Clock::time_point{}) {
+            steady_at_ = f.at;
+        } else {
+            auto expected = steady_at_ + period;
+            auto off = f.at - expected;
+            steady_at_ = (off > period || off < -period) ? f.at : expected + off / 8;
+        }
+        f.steady = steady_at_;
+    }
+
     // the newest whole frame drawn again where the display is between it and the frame before, and shown
     void Show() {
         using namespace std::chrono;
         uint32_t console = app::ConsoleRefresh(), monitor = app::MonitorRefresh();
         auto period = nanoseconds(1000000000ull / (monitor ? monitor : 60));
         auto now = Clock::now();
+        // the refresh this frame is for: its slot on the schedule, unless that is more than a refresh gone
+        auto slot = now - next_show_ > period ? now : next_show_;
         next_show_ = std::max(next_show_ + period, now);
         // a refresh without a new frame, rather than a backlog the title's frames wait behind
         if (inner_->ShowBehind()) {
             StatsNow(now).skipped++;
             return;
         }
-        float t = std::clamp(duration<float>(now - shown_.at).count() * float(console), 0.0f, 1.0f);
+        bool steady = app::Get().steady_interpolation && shown_.steady != Clock::time_point{};
+        // steady: sampled a little after the slot. A title frame can come in between a refresh's slot and its show; at
+        // the slot itself that refresh would come before the frame's time, its t held at 0 and the next step doubled.
+        float t = std::clamp(
+            duration<float>(steady ? slot + kSteadyLead - shown_.steady : now - shown_.at).count() * float(console), 0.0f,
+            1.0f);
         ShowAt(t);
         Stats& st = StatsNow(now);
         double ms = duration<double, std::milli>(Clock::now() - now).count();
@@ -1374,6 +1400,8 @@ private:
     std::vector<DrawRec> older_;   // the frame before before_'s, what they moved from: how they were moving
     State replay_;
     Clock::time_point next_show_{};
+    Clock::time_point steady_at_{};  // SteadyClock's
+    static constexpr auto kSteadyLead = std::chrono::microseconds(3000);
     // diagnosis (F5, F6): the in-between frames and the title frames they come between, in windows of 2 s
     struct Stats {
         uint32_t shows = 0, frames = 0, skipped = 0;

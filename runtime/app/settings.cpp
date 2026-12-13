@@ -50,6 +50,8 @@ void Load() {
     s.fps_cap = t["fps_cap"].value_or(s.fps_cap);
     s.vsync = t["vsync"].value_or(s.vsync);
     s.frame_interpolation = t["frame_interpolation"].value_or(s.frame_interpolation);
+    s.steady_interpolation = t["steady_interpolation"].value_or(s.steady_interpolation);
+    if (const char* v = std::getenv("XBE_INTERP_CLOCK")) s.steady_interpolation = std::string(v) == "steady";
     s.aniso = t["anisotropic_filtering"].value_or(s.aniso);
     s.custom_textures = t["custom_textures"].value_or(s.custom_textures);
     s.dump_textures = t["dump_textures"].value_or(s.dump_textures);
@@ -75,6 +77,7 @@ toml::table Table() {
                   {"fps_cap", int64_t(s.fps_cap)},
                   {"vsync", s.vsync},
                   {"frame_interpolation", s.frame_interpolation},
+                  {"steady_interpolation", s.steady_interpolation},
                   {"anisotropic_filtering", int64_t(s.aniso)},
                   {"custom_textures", s.custom_textures},
                   {"dump_textures", s.dump_textures},

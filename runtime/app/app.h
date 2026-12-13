@@ -26,6 +26,10 @@ struct Settings {
     // frames drawn between the title's at the monitor's refresh, its draws' transforms moved part way from the last
     // frame's: smooth motion above the console's rate, one title frame behind
     bool frame_interpolation = false;
+    // where the in-between frames' t comes from: false, the newest title frame's arrival and the moment each is drawn;
+    // true, a steady clock - a title frame every console period, eased toward the arrivals, sampled at each refresh's
+    // scheduled time - so each refresh moves the picture by the same amount (XBE_INTERP_CLOCK=steady|arrival overrides)
+    bool steady_interpolation = false;
     uint32_t aniso = 0;              // 0 as the game asks
     bool custom_textures = true;     // images in textures\replacement\ beside the exe replace the game's
     bool dump_textures = false;      // each texture once into textures\dumps\ beside the exe
