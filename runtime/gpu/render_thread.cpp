@@ -770,21 +770,32 @@ private:
         }
         // the lanes compared: read by the position, and numbers (a NaN or infinity says nothing about where it is)
         auto use = [&](size_t k, int i, float x) { return (row_lanes_[k] & (8 >> i)) && std::isfinite(x); };
-        // As many draws as before: they moved together by about their mean's move (the parts of one aircraft), which
+        // As many draws as before: they moved together by about their median's move (the parts of one aircraft), which
         // comes out before comparing, so they pair by where they are in the group, not by how near they came. Two
-        // flames 1.4 apart on an aircraft that moves 2 a frame are each nearer the other's last place.
+        // flames 1.4 apart on an aircraft that moves 2 a frame are each nearer the other's last place. The median, not
+        // the mean: the same count can be one draw gone and another come. A terrain tile left the view at one edge as
+        // one came in at the other, 80 apart; that moved the group's mean by 10, more than the tiles' spacing, and
+        // the tiles paired with their neighbours and were drawn apart for two in-between frames.
         shift_.assign(rows_.size() * 4, 0.0);
         if (from.size() == to.size()) {
+            auto median = [](std::vector<double>& v) {
+                size_t h = v.size() / 2;
+                std::nth_element(v.begin(), v.begin() + ptrdiff_t(h), v.end());
+                double m = v[h];
+                if (v.size() % 2 == 0) m = (m + *std::max_element(v.begin(), v.begin() + ptrdiff_t(h))) / 2;
+                return m;
+            };
             for (size_t k = 0; k < rows_.size(); k++)
                 for (int i = 0; i < 4; i++) {
-                    double m = 0;
-                    size_t n = 0;
+                    lane_to_.clear();
+                    lane_from_.clear();
                     for (int32_t t : to)
-                        if (float v = Row(rec_.draws[size_t(t)], rows_[k])[i]; use(k, i, v)) m += v, n++;
+                        if (float v = Row(rec_.draws[size_t(t)], rows_[k])[i]; use(k, i, v)) lane_to_.push_back(v);
                     for (int32_t f : from)
-                        if (float v = Row(shown_.draws[size_t(f)], rows_[k])[i]; use(k, i, v)) m -= v, n++;
+                        if (float v = Row(shown_.draws[size_t(f)], rows_[k])[i]; use(k, i, v)) lane_from_.push_back(v);
                     // every copy's lane a number, or it says nothing of the group's move
-                    shift_[k * 4 + size_t(i)] = n == to.size() * 2 ? m / double(to.size()) : 0.0;
+                    if (lane_to_.size() == to.size() && lane_from_.size() == from.size())
+                        shift_[k * 4 + size_t(i)] = median(lane_to_) - median(lane_from_);
                 }
         }
         pairs_.clear();
@@ -1393,7 +1404,7 @@ private:
     std::vector<size_t> rows_;  // Pair's
     std::vector<uint8_t> row_lanes_;
     std::unordered_map<uint64_t, std::array<uint8_t, 192>> pos_rows_;  // PositionConstants by program hash
-    std::vector<double> shift_;
+    std::vector<double> shift_, lane_to_, lane_from_;
     std::vector<std::pair<double, std::pair<int32_t, int32_t>>> pairs_;
     static constexpr size_t kNearest = 4096;  // the most pairs Pair weighs in a group
     std::unordered_set<uint32_t> drawn_;  // the targets the title has drawn, by physical address
