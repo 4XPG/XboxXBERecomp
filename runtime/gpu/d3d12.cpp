@@ -2330,19 +2330,20 @@ constexpr float kFogTableLinear = 3.0f;
 // internal: the vertex fog path, where oFog is the blend factor instead of the table's view depth
 constexpr float kFogTableVertex = 4.0f;
 
-// Table fog is applied to the view depth. The ground (B0104D41) and water (B0104E11 sea, B0104DF1 canals)
-// programs instead write the D3D fog factor into oFog, which the 4242 state's vertex-fog path consumes; the other
-// passes use the table states.
+// Table fog is applied to the view depth. The world programs that compute their own distance fog (ground,
+// mountains, sea, canals) instead write the D3D fog factor into oFog, which the 4242 state's vertex-fog path
+// consumes; the other passes use the table states.
 void FillFogConstants(const State& s, bool vertex_program, DrawConstants& c) {
-    // The ground program (B0104D41) and the water programs (B0104E11 for the sea, B0104DF1 for the city canals)
-    // compute their own distance fog into oFog from c[120]. The 4242 state leaves the fog table at none on those
+    // Those programs compute the factor into oFog from c[120]. The 4242 state leaves the fog table at none on their
     // passes, but the authored fog colour is present. Use the program's factor as vertex fog for them only, so the
-    // cloud/HUD passes keep their state-driven fog.
-    const bool terrain = s.vs_handle == 0xB0104D41;
-    const bool water = s.vs_handle == 0xB0104E11 || s.vs_handle == 0xB0104DF1;
-    if (!s.rs[kRsFogEnable] && !terrain && !water) return;
-    // The state-driven passes use pixel (table) fog; the ground and water programs supply their own factor.
-    uint32_t table = (terrain || water) ? kFogTableVertex : s.rs[kRsFogTableMode];
+    // cloud/HUD passes keep their state-driven fog. They are told apart by their code, not by handle: the handles
+    // follow the order a mission creates its programs (ground B0104D41 and mountains B0104D51 in The Rising Threat,
+    // sea B0104E11, canals B0104DF1, Saice Canal's water B0104E01). B0104D81 (the aircraft's full-bright parts)
+    // writes oFog without c[120] and is left alone.
+    const bool own_fog = vertex_program && s.vs && WritesFogFromConstants(s.vs->program);
+    if (!s.rs[kRsFogEnable] && !own_fog) return;
+    // The state-driven passes use pixel (table) fog; the world programs supply their own factor.
+    uint32_t table = own_fog ? kFogTableVertex : s.rs[kRsFogTableMode];
     if (table == kFogTableNone) {
         c.fog[3] = 0.0f;  // the shader's fogfactor returns 1 (no fog)
         return;

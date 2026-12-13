@@ -1156,6 +1156,17 @@ public:
         std::unordered_map<uint32_t, std::shared_ptr<PixelShader>> pss;
         inner_->SetFrameSink(&sink);
         if (interp >= 0) SetInterp(interp != 0);
+        // XBE_TRACE_CAPTURE=n[,m...]: an F3 capture of each of those title frames (needs XBE_CAPTURE_DIR)
+        std::vector<uint64_t> captures;
+        {
+            char v[256];
+            DWORD n = GetEnvironmentVariableA("XBE_TRACE_CAPTURE", v, sizeof(v));
+            for (char* c = n && n < sizeof(v) ? v : nullptr; c && *c;) {
+                captures.push_back(std::strtoull(c, &c, 10));
+                while (*c == ',' || *c == ' ') c++;
+            }
+        }
+        uint64_t title_frames = 0;
         Batch b;
         size_t next = 0;
         auto run_to = [&](size_t end) {
@@ -1262,6 +1273,11 @@ public:
                     // twice (a few of 3,955 differed between runs on one trace, late in it; the cause is not found)
                     if (sync) inner_->Flush();
                     bool presented = !b.cmds.empty() && b.cmds.back().op == Op::Present;
+                    if (presented && ++title_frames &&
+                        std::find(captures.begin(), captures.end(), title_frames + 1) != captures.end()) {
+                        LOGR("trace: capturing title frame %llu", (unsigned long long)(title_frames + 1));
+                        g_capture = true;  // F3 captures the next frame: set one frame ahead
+                    }
                     if (presented && interpolate_ && shown_.at != Clock::time_point{})
                         for (float t : ts) ShowAt(t);
                     if ((++batches & 15) == 0) Pump(stop);
@@ -1444,6 +1460,7 @@ std::unique_ptr<Backend> CreateThreadedBackend(std::unique_ptr<Backend> inner) {
 // - XBE_TRACE_VIDEO=0: no video; XBE_TRACE_CROP=w:h:x:y crops it
 // - XBE_TRACE_FAST=1: no wait for the GPU after each batch
 // - XBE_TRACE_REALTIME=1: played at the recording's pace, to watch in its window
+// - XBE_TRACE_CAPTURE=n[,m...]: an F3 capture of title frames n, m (with XBE_CAPTURE_DIR set)
 int PlayTrace(std::unique_ptr<Backend> inner, const wchar_t* path) {
     auto env = [](const wchar_t* name) {
         wchar_t v[512];

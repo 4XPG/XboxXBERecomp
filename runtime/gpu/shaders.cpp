@@ -709,6 +709,40 @@ bool ReadsViewportOffset(const std::vector<uint32_t>& prog) {
     return false;
 }
 
+constexpr uint32_t kFogParamsConstant = 120;  // c24: the title's fog parameters (start, scale, ...)
+constexpr uint32_t kOutFog = 5;               // output register oFog
+constexpr uint32_t kMacArlEarly = 13;         // arl writes a0, not a temporary
+
+// The value written to oFog is computed from c[120]: which temporaries carry a value derived from it is tracked
+// through the program, by register (lanes are not told apart). Reading c[120] for something else (the aircraft
+// program reads it for its lighting and writes a constant to oFog) does not count.
+bool WritesFogFromConstants(const std::vector<uint32_t>& prog) {
+    bool carries[13] = {};  // R0..R11, and R12 (oPos)
+    for (size_t n = 0; n + 4 <= prog.size(); n += 4) {
+        Tok k{&prog[n]};
+        uint32_t mac = k.f(1, 21, 4), ilu = k.f(1, 25, 3);
+        const uint32_t mux[3] = {k.f(2, 26, 2), k.f(2, 11, 2), k.f(3, 28, 2)};
+        const uint32_t reg[3] = {k.f(2, 28, 4), k.f(2, 13, 4), k.f(2, 0, 2) << 2 | k.f(3, 30, 2)};
+        bool from[3];
+        for (int i = 0; i < 3; i++)
+            from[i] = (mux[i] == 1 && reg[i] <= 12 && carries[reg[i]]) ||
+                      (mux[i] == kMuxConstant && !k.f(3, 1, 1) && k.f(1, 13, 8) == kFogParamsConstant);
+        // the operands each unit reads: MAC mov a, add a c, mad a b c, the rest a b; ILU c
+        bool mac_from = mac && (from[0] || (mac != 1 && mac != 3 && from[1]) || ((mac == 3 || mac == 4) && from[2]));
+        bool ilu_from = ilu && from[2];
+        uint32_t r = k.f(3, 20, 4);
+        if (mac && mac != kMacArlEarly && k.f(3, 24, 4) && r <= 12) carries[r] = mac_from;
+        uint32_t ir = mac ? 1 : r;
+        if (ilu && k.f(3, 16, 4) && ir <= 12) carries[ir] = ilu_from;
+        if (k.f(3, 12, 4) && k.f(3, 11, 1) && (k.f(3, 3, 8) & 0xF) == kOutFog) {
+            bool use_ilu = k.f(3, 2, 1) == 1;
+            if (use_ilu ? ilu_from : mac_from) return true;
+        }
+        if (k.f(3, 0, 1)) break;  // last instruction
+    }
+    return false;
+}
+
 constexpr uint32_t kMacDph = 6;
 constexpr uint32_t kMacDp4 = 7;
 constexpr uint32_t kMacArl = 13;

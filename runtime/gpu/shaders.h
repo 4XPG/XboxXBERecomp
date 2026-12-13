@@ -49,6 +49,9 @@ PixelKey MakePixelKey(const State& s, const TexInfo tex[4]);
 std::string VertexProgramHlsl(const std::vector<uint32_t>& program, uint16_t regs, uint64_t decode = 0, bool terrain = false);
 // the program reads c-37, the viewport offset that carries the XDK's half pixel screen space offset
 bool ReadsViewportOffset(const std::vector<uint32_t>& program);
+// the program writes oFog from c[120] (c24), the title's fog parameters: it computes its own D3D fog factor,
+// as the ground, mountain and water programs do (the value written to oFog is derived from c[120])
+bool WritesFogFromConstants(const std::vector<uint32_t>& program);
 // the constants (0..191, c-96 on) the program computes oPos from, the lanes of each it reads (x 8 .. w 1); none when
 // a0 selects one there
 std::array<uint8_t, 192> PositionConstants(const std::vector<uint32_t>& program);
