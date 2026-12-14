@@ -2,6 +2,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 #include "gpu/state.h"
 
@@ -77,6 +78,18 @@ public:
     virtual void SetFrameSink(FrameSink*) {}
     // the frames still in flight to the sink: waits for them
     virtual void DrainFrames() {}
+    // frames shown so far (a FrameSink's index counts the same; TraceReset sets it back to 0)
+    virtual uint64_t FramesShown() const { return 0; }
+    // the last frame shown: how long the swap chain's Present blocked, ms
+    virtual float LastSwapMs() const { return 0; }
+    // GPU time per frame shown, from timestamps around each command list: while on, the frames the GPU is done
+    // with since the last call, oldest first
+    struct GpuTime {
+        uint64_t frame;  // as FramesShown counts it
+        float ms;        // the GPU busy on the lists since the frame before was shown
+    };
+    virtual void SetGpuTiming(bool) {}
+    virtual void TakeGpuTimes(std::vector<GpuTime>&) {}
 
 private:
     uint32_t fence_ = 0;
@@ -91,6 +104,7 @@ int PlayTrace(std::unique_ptr<Backend> inner, const wchar_t* path);
 // perf diagnostic: the title's thread recording for the render thread, and waiting on it
 inline std::atomic<uint64_t> g_perf_capture_ns{0}, g_perf_wait_ns{0}, g_perf_waits{0};
 inline std::atomic<uint64_t> g_perf_wait_kind_ns[6];  // read-back, resource, fence, flush, copy, next frame
+inline std::atomic<uint64_t> g_wait_total_ns[6];      // the same, never set back: GPU traces take their differences
 inline std::atomic<uint64_t> g_perf_sync_late{0}, g_perf_sync_block{0};  // read-backs the title waited for, by cause
 
 // F3: save the next frame, every draw and target, under diag::CaptureDir

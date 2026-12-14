@@ -53,6 +53,7 @@ void Load() {
     s.fps_cap = t["fps_cap"].value_or(s.fps_cap);
     s.vsync = t["vsync"].value_or(s.vsync);
     s.frame_interpolation = t["frame_interpolation"].value_or(s.frame_interpolation);
+    s.interp_fps_cap = t["interp_fps_cap"].value_or(s.interp_fps_cap);
     s.aniso = t["anisotropic_filtering"].value_or(s.aniso);
     std::string msaa = t["msaa"].value_or(std::string(kMsaa[std::min(s.msaa, 3u)]));
     for (uint32_t i = 0; i < kMsaaCount; i++)
@@ -62,6 +63,7 @@ void Load() {
     s.dump_textures = t["dump_textures"].value_or(s.dump_textures);
     s.texture_dump_format = std::min(t["texture_dump_format"].value_or(s.texture_dump_format), 1u);
     s.join_ip = t["join_ip"].value_or(s.join_ip);
+    s.trace_ring = t["trace_ring"].value_or(s.trace_ring);
     s.audio_output = std::min(t["audio_output"].value_or(s.audio_output), audio::kOutputMono);
     s.monitor = t["monitor"].value_or(s.monitor);
     std::string aspect = t["aspect_ratio"].value_or(std::string(kAspects[std::min(s.aspect, 2u)]));
@@ -113,6 +115,7 @@ toml::table Table() {
                   {"fps_cap", int64_t(s.fps_cap)},
                   {"vsync", s.vsync},
                   {"frame_interpolation", s.frame_interpolation},
+                  {"interp_fps_cap", int64_t(s.interp_fps_cap)},
                   {"anisotropic_filtering", int64_t(s.aniso)},
                   {"msaa", kMsaa[std::min(s.msaa, 3u)]},
                   {"smaa", s.smaa},
@@ -129,7 +132,8 @@ toml::table Table() {
                   {"left_stick_deadzone", int64_t(s.stick_deadzone[0])},
                   {"right_stick_deadzone", int64_t(s.stick_deadzone[1])},
                   {"left_stick_sensitivity", int64_t(s.stick_sensitivity[0])},
-                  {"right_stick_sensitivity", int64_t(s.stick_sensitivity[1])}};
+                  {"right_stick_sensitivity", int64_t(s.stick_sensitivity[1])},
+                  {"trace_ring", s.trace_ring}};
     toml::table keys;
     for (int i = 0; i < kControls; i++)
         keys.insert(kControlNames[i], toml::array{std::string(KeyName(s.keys[i][0])), std::string(KeyName(s.keys[i][1]))});

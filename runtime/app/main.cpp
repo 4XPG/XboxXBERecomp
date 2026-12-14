@@ -176,6 +176,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == VK_F4 && !(lp & (1 << 30))) gpu::trace::g_toggle = true;  // not on key repeat
             if (wp == VK_F5 && !(lp & (1 << 30))) gpu::g_reset |= 1;
             if (wp == VK_F6 && !(lp & (1 << 30))) gpu::g_reset |= 2;
+            // F7 saves the rolling buffer, Ctrl+F7 turns it on or off
+            if (wp == VK_F7 && !(lp & (1 << 30)))
+                (GetKeyState(VK_CONTROL) & 0x8000 ? gpu::trace::g_ring_toggle : gpu::trace::g_ring_save) = true;
             return 0;
         case WM_ACTIVATE:
             LOGR("window: %s", LOWORD(wp) == WA_INACTIVE ? "inactive" : "active");
@@ -282,7 +285,8 @@ void Pace() {
     using clock = std::chrono::steady_clock;
     static clock::time_point next = clock::now();
     g_monitor_refresh.store(RefreshRate(), std::memory_order_relaxed);
-    uint32_t cap = Get().fps_cap;
+    // interpolated, the title keeps the console's rate and interp_fps_cap paces the frames drawn between
+    uint32_t cap = Get().frame_interpolation ? kFpsCapConsole : Get().fps_cap;
     if (cap == kFpsCapRefresh) cap = RefreshRate();
     if (cap == kFpsCapConsole) cap = ConsoleRefresh();
     auto now = clock::now();
