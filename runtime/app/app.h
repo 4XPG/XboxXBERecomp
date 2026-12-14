@@ -58,6 +58,8 @@ struct Settings {
     // frame's: smooth motion above the console's rate, one title frame behind
     bool frame_interpolation = false;
     uint32_t aniso = 0;              // 0 as the game asks
+    uint32_t msaa = 0;               // 0 none, 1 2 3 MSAA 2x 4x 8x on the scene
+    bool smaa = false;               // SMAA 1x on the finished frame
     bool custom_textures = true;     // images in textures\replacement\ beside the exe replace the game's
     bool dump_textures = false;      // each texture once into textures\dumps\ beside the exe
     uint32_t texture_dump_format = 0;  // 0 PNG, 1 DDS

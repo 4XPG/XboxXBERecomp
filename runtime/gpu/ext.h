@@ -38,6 +38,13 @@ struct Target {
     uint64_t tag = ~0ull;    // the extension's
     uint64_t replay_pass = 0;  // frame interpolation: the replay that last drew it
     uint64_t frame_drawn = ~0ull;  // frame interpolation: the title's frame that last drew it
+    // MSAA twin (Renderer::msaa_): this target's multisampled draw surface, resolved into res when read
+    Microsoft::WRL::ComPtr<ID3D12Resource> ms;
+    uint32_t ms_view = 0;
+    D3D12_RESOURCE_STATES ms_state = D3D12_RESOURCE_STATE_COMMON;
+    bool ms_dirty = false;  // the twin has pixels res does not
+    bool ms_stale = true;   // the twin has no pixels of res yet, and fills from it before its first draw
+    uint32_t ms_samples = 1;  // the twin's sample count, 1 when there is none
 };
 
 // what the renderer lends an extension, on the render thread

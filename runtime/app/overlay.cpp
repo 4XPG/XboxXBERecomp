@@ -444,6 +444,13 @@ void Graphics(Settings& s) {
         s.aniso = uint32_t(anisos[a]);
         Save();
     }
+    int ms = int(s.msaa % 4);
+    const char* ms_names[] = {"Off", "2x", "4x", "8x"};
+    if (RowChoice("MSAA", &ms, ms_names, 4, "Smooths the edges of the 3D scene; applies at once.")) {
+        s.msaa = uint32_t(ms);
+        Save();
+    }
+    if (RowCheck("SMAA", &s.smaa, "Smooths the finished frame, HUD included; applies at once.")) Save();
     if (RowCheck("Show frames a second", &s.show_fps)) Save();
     if (RowCheck("Custom textures", &s.custom_textures, "Images in textures/replacement beside the exe replace the game's.")) Save();
     if (RowCheck("Dump textures", &s.dump_textures, "Each texture once into textures/dumps beside the exe.")) Save();

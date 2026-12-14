@@ -23,6 +23,8 @@ namespace app {
 namespace {
 
 const char* kModes[] = {"fullscreen", "borderless", "windowed"};
+const char* kMsaa[] = {"off", "msaa2", "msaa4", "msaa8"};
+constexpr uint32_t kMsaaCount = 4;
 const char* kAspects[] = {"auto", "4:3", "16:9"};
 
 std::filesystem::path File() { return ExeDir() / kGame.settings; }
@@ -52,6 +54,10 @@ void Load() {
     s.vsync = t["vsync"].value_or(s.vsync);
     s.frame_interpolation = t["frame_interpolation"].value_or(s.frame_interpolation);
     s.aniso = t["anisotropic_filtering"].value_or(s.aniso);
+    std::string msaa = t["msaa"].value_or(std::string(kMsaa[std::min(s.msaa, 3u)]));
+    for (uint32_t i = 0; i < kMsaaCount; i++)
+        if (msaa == kMsaa[i]) s.msaa = i;
+    s.smaa = t["smaa"].value_or(s.smaa);
     s.custom_textures = t["custom_textures"].value_or(s.custom_textures);
     s.dump_textures = t["dump_textures"].value_or(s.dump_textures);
     s.texture_dump_format = std::min(t["texture_dump_format"].value_or(s.texture_dump_format), 1u);
@@ -108,6 +114,8 @@ toml::table Table() {
                   {"vsync", s.vsync},
                   {"frame_interpolation", s.frame_interpolation},
                   {"anisotropic_filtering", int64_t(s.aniso)},
+                  {"msaa", kMsaa[std::min(s.msaa, 3u)]},
+                  {"smaa", s.smaa},
                   {"custom_textures", s.custom_textures},
                   {"dump_textures", s.dump_textures},
                   {"texture_dump_format", int64_t(s.texture_dump_format)},
