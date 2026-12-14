@@ -24,8 +24,13 @@ struct Settings {
     uint32_t fps_cap = kFpsCapConsole;  // 0 unlimited, kFpsCapRefresh the monitor's refresh rate, else frames a second
     bool vsync = true;
     // frames drawn between the title's at the monitor's refresh, its draws' transforms moved part way from the last
-    // frame's: smooth motion above the console's rate, one title frame behind
+    // frame's: smooth motion above the console's rate, one title frame behind. The title itself then keeps the
+    // console's rate whatever fps_cap says: a title that counts time in frames would run fast, and its frames ahead
+    // of the GPU read visibility tests that are not done yet.
     bool frame_interpolation = false;
+    // the frames drawn between: 0 unlimited (above the refresh only without vsync), kFpsCapRefresh the monitor's
+    // refresh rate, else frames a second
+    uint32_t interp_fps_cap = kFpsCapRefresh;
     uint32_t aniso = 0;              // 0 as the game asks
     bool custom_textures = true;     // images in textures\replacement\ beside the exe replace the game's
     bool dump_textures = false;      // each texture once into textures\dumps\ beside the exe

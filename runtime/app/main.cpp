@@ -278,7 +278,8 @@ void Pace() {
     using clock = std::chrono::steady_clock;
     static clock::time_point next = clock::now();
     g_monitor_refresh.store(RefreshRate(), std::memory_order_relaxed);
-    uint32_t cap = Get().fps_cap;
+    // interpolated, the title keeps the console's rate and interp_fps_cap paces the frames drawn between
+    uint32_t cap = Get().frame_interpolation ? kFpsCapConsole : Get().fps_cap;
     if (cap == kFpsCapRefresh) cap = RefreshRate();
     if (cap == kFpsCapConsole) cap = ConsoleRefresh();
     auto now = clock::now();

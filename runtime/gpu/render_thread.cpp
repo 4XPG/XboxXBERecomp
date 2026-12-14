@@ -935,8 +935,11 @@ private:
     // the newest whole frame drawn again where the display is between it and the frame before, and shown
     void Show() {
         using namespace std::chrono;
-        uint32_t console = app::ConsoleRefresh(), monitor = app::MonitorRefresh();
-        auto period = nanoseconds(1000000000ull / (monitor ? monitor : 60));
+        uint32_t console = app::ConsoleRefresh(), monitor = app::MonitorRefresh(), cap = app::Get().interp_fps_cap;
+        auto refresh = nanoseconds(1000000000ull / (monitor ? monitor : 60));
+        // interp_fps_cap: unlimited shows as often as the title's frames leave time for, vsync and ShowBehind
+        // holding them to what the display and the GPU take
+        auto period = cap == app::kFpsCapRefresh ? refresh : cap ? nanoseconds(1000000000ull / cap) : nanoseconds(0);
         auto now = Clock::now();
         next_show_ = std::max(next_show_ + period, now);
         // a refresh without a new frame, rather than a backlog the title's frames wait behind
@@ -968,7 +971,7 @@ private:
             p.render_ms = std::max(0.0f, float(ms) - p.present_ms);
             p.t = t;
             trace::Emit(trace::kPerf, &p, sizeof(p));
-            if (last_show_ != Clock::time_point{} && now - last_show_ > 2 * period)
+            if (last_show_ != Clock::time_point{} && now - last_show_ > 2 * std::max(period, refresh))
                 TraceMark(trace::kMarkShowGap, float(duration<double, std::milli>(now - last_show_).count()), now);
             last_show_ = now;
             TraceGpu();
