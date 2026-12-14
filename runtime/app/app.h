@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <mutex>
@@ -17,6 +18,36 @@ enum class DisplayMode : uint32_t { Fullscreen, Borderless, Windowed };
 inline constexpr uint32_t kFpsCapRefresh = 1;  // fps_cap: the monitor's refresh rate
 inline constexpr uint32_t kFpsCapConsole = 2;  // fps_cap: the console's, which a title presenting on the blank keeps to
 
+// one console input: the first sixteen are the pad report's buttons and analogs, then the stick directions the
+// keyboard's WASD/IJKL and a controller's sticks press
+enum Control : int {
+    kCtrlDpadUp, kCtrlDpadDown, kCtrlDpadLeft, kCtrlDpadRight, kCtrlStart, kCtrlBack, kCtrlLeftThumb, kCtrlRightThumb,
+    kCtrlA, kCtrlB, kCtrlX, kCtrlY, kCtrlBlack, kCtrlWhite, kCtrlLeftTrigger, kCtrlRightTrigger,
+    kCtrlLeftStickLeft, kCtrlLeftStickRight, kCtrlLeftStickUp, kCtrlLeftStickDown,
+    kCtrlRightStickLeft, kCtrlRightStickRight, kCtrlRightStickUp, kCtrlRightStickDown, kControls
+};
+inline constexpr const char* kControlNames[kControls] = {
+    "dpad_up", "dpad_down", "dpad_left", "dpad_right", "start", "back", "left_thumb", "right_thumb",
+    "a", "b", "x", "y", "black", "white", "left_trigger", "right_trigger",
+    "left_stick_left", "left_stick_right", "left_stick_up", "left_stick_down",
+    "right_stick_left", "right_stick_right", "right_stick_up", "right_stick_down"};
+inline constexpr const char* kControlLabels[kControls] = {
+    "D-pad up", "D-pad down", "D-pad left", "D-pad right", "Start", "Back", "Left stick click", "Right stick click",
+    "A", "B", "X", "Y", "Black (RB)", "White (LB)", "Left trigger", "Right trigger",
+    "Left stick left", "Left stick right", "Left stick up", "Left stick down",
+    "Right stick left", "Right stick right", "Right stick up", "Right stick down"};
+// the default keys (virtual key codes): arrows, Return/Backspace, the shifts, Z X C V E Q, 1 2, WASD and IJKL
+inline constexpr std::array<std::array<uint16_t, 2>, kControls> DefaultKeys() {
+    return {{{0x26, 0}, {0x28, 0}, {0x25, 0}, {0x27, 0}, {0x0D, 0}, {0x08, 0}, {0xA0, 0}, {0xA1, 0},
+             {'Z', 0x20}, {'X', 0}, {'C', 0}, {'V', 0}, {'E', 0}, {'Q', 0}, {'1', 0}, {'2', 0},
+             {'A', 0}, {'D', 0}, {'W', 0}, {'S', 0}, {'J', 0}, {'L', 0}, {'I', 0}, {'K', 0}}};
+}
+inline constexpr std::array<uint32_t, 16> DefaultPadMap() {
+    std::array<uint32_t, 16> m{};
+    for (uint32_t i = 0; i < 16; i++) m[i] = i;
+    return m;
+}
+
 struct Settings {
     DisplayMode display_mode = DisplayMode::Borderless;
     uint32_t width = 0, height = 0;  // 0 is the desktop mode
@@ -32,6 +63,20 @@ struct Settings {
     uint32_t texture_dump_format = 0;  // 0 PNG, 1 DDS
     uint32_t audio_output = 0;         // audio::kOutputAuto, Stereo, Surround or Mono
     std::string join_ip;                   // co-op: a host past the LAN the system link search also asks
+    uint32_t monitor = 0;            // 0 the primary display, n the nth display Windows lists
+    uint32_t aspect = 0;             // 0 from the screen's shape, 1 4:3, 2 16:9 (held from the boot, as the title reads it then)
+    bool show_fps = false;           // frames a second in a corner
+    uint32_t language = 1;           // the console's language (XC_LANGUAGE, GameInfo::languages), at the next start
+    bool keyboard = true;            // the keyboard drives controller 1 (the game's pad hook reads the keys below)
+    // a controller's sticks, left [0] and right [1], before the game reads them: a round dead zone (percent of the throw
+    // from the centre that reads as centred, the rest stretched to the full throw; the game's own dead zone still
+    // follows) and a sensitivity (percent: 50 gives half the deflection, so half the turning speed at full throw)
+    uint32_t stick_deadzone[2] = {0, 0};
+    uint32_t stick_sensitivity[2] = {100, 100};
+    // controls, by Control below: up to two keys (Windows virtual key codes, 0 none) that press each on controller 1
+    std::array<std::array<uint16_t, 2>, kControls> keys = DefaultKeys();
+    // and the physical pad input that drives each button control on a controller (identity unless bound otherwise)
+    std::array<uint32_t, 16> pad_map = DefaultPadMap();
 };
 
 Settings& Get();
@@ -40,6 +85,14 @@ void Save();
 void LogSettings();  // every setting, as the settings file has them
 void LogSystem();    // the machine and the settings, at a run's start
 void ApplyDisplay();  // any thread
+void* Monitor();      // the chosen monitor (Settings::monitor), or the primary
+std::vector<std::string> Monitors();  // one name per display, in the order Settings::monitor lists them
+bool OverlayOpen();
+void ToggleOverlay();        // the settings window (F1, or Back + Start on a pad)
+void DrawOverlay(double fps);  // the fps counter and the settings window, inside the ImGui frame
+bool OverlayKey(uint16_t vk);  // a key binding this press: true when it took it (window thread)
+const char* KeyName(uint16_t vk);              // the settings file's name for a key, "" for none
+uint16_t KeyFromName(const std::string& name);  // and back
 struct Mode {
     uint32_t width, height;
 };
@@ -105,6 +158,9 @@ struct GameInfo {
     void (*rumble)(int port, uint16_t& left, uint16_t& right);
     // xbe file name, SHA-1: other releases the executable runs, each from its own [xbe] named config
     std::vector<std::pair<const char*, const char*>> releases;
+    // the languages a title has on its disc, as the console's setting numbers them (1 English, 2 Japanese, 3 German,
+    // 4 French...), for Settings::language; empty: the title has one
+    std::vector<uint32_t> languages;
 };
 extern const GameInfo kGame;
 
