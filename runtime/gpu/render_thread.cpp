@@ -19,6 +19,8 @@
 #include <cstring>
 #include <cstdio>
 #include <deque>
+#include <functional>
+#include <iterator>
 #include <filesystem>
 #include <mutex>
 #include <thread>
@@ -422,6 +424,7 @@ private:
         uint64_t ns = Ns(t);
         g_perf_wait_ns += ns;
         g_perf_wait_kind_ns[size_t(kind)] += ns;
+        g_wait_total_ns[size_t(kind)] += ns;
         if (why) {
             g_perf_waits++;
             if (diag::Perf()) LOG_FIRST(32, "render thread: the title waited %.2f ms for a %s", ns / 1e6, why);
@@ -433,6 +436,14 @@ private:
         if (auto set = reinterpret_cast<SetDescription>(
                 reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription"))))
             set(GetCurrentThread(), L"render");
+        auto env_on = [](const char* name) {
+            char v[8];
+            DWORD n = GetEnvironmentVariableA(name, v, sizeof(v));
+            return n && n < sizeof(v) && v[0] == '1';
+        };
+        ring_want_ = app::Get().trace_ring || env_on("XBE_TRACE_RING");
+        ring_hash_ = env_on("XBE_TRACE_RING_HASH");
+        ring_autosave_ = env_on("XBE_TRACE_RING_AUTOSAVE");
         for (;;) {
             SetInterp(app::Get().frame_interpolation);
             bool showing = interpolate_ && shown_.at != Clock::time_point{};
@@ -458,13 +469,19 @@ private:
                 continue;
             }
             bool tracing = trace::Recording(), presented = false;
+            auto run_t = Clock::now();
+            uint64_t run_cost = trace::g_cost_ns + trace::g_hash_ns;
             if (tracing) TraceBatch(*b);
             for (size_t i = 0; i < b->cmds.size(); i++) {
                 Step(*b, b->cmds[i]);
                 if (tracing) trace::Mark(int32_t(i));
                 presented = presented || b->cmds[i].op == Op::Present;
             }
-            if (tracing) trace::Emit(trace::kEnd, nullptr, 0);
+            if (tracing) {
+                trace::Emit(trace::kEnd, nullptr, 0);
+                // the batch's time without the trace's own
+                frame_render_ns_ += Ns(run_t) - std::min<uint64_t>(Ns(run_t), trace::g_cost_ns + trace::g_hash_ns - run_cost);
+            }
             if (presented) AtPresent();
             uint64_t id = b->id;
             b->cmds.clear();
@@ -925,8 +942,14 @@ private:
         // a refresh without a new frame, rather than a backlog the title's frames wait behind
         if (inner_->ShowBehind()) {
             StatsNow(now).skipped++;
+            if (trace::Recording()) {
+                uint64_t ns = Ns(trace_t0_);
+                trace::Emit(trace::kSkip, &ns, 8);
+                if (skip_streak_++ == 0) TraceMark(trace::kMarkSkip, 0, now);
+            }
             return;
         }
+        skip_streak_ = 0;
         float t = std::clamp(duration<float>(now - shown_.at).count() * float(console), 0.0f, 1.0f);
         ShowAt(t);
         Stats& st = StatsNow(now);
@@ -937,6 +960,18 @@ private:
             trace::Mark(-1);
             uint64_t ns = Ns(trace_t0_);
             trace::Emit(trace::kShow, {{&t, 4}, {&ns, 8}});
+            trace::Perf p;
+            p.ns = ns;
+            p.what = trace::kInBetween;
+            p.index = inner_->FramesShown() - 1 - trace_shown0_;
+            p.present_ms = inner_->LastSwapMs();
+            p.render_ms = std::max(0.0f, float(ms) - p.present_ms);
+            p.t = t;
+            trace::Emit(trace::kPerf, &p, sizeof(p));
+            if (last_show_ != Clock::time_point{} && now - last_show_ > 2 * period)
+                TraceMark(trace::kMarkShowGap, float(duration<double, std::milli>(now - last_show_).count()), now);
+            last_show_ = now;
+            TraceGpu();
         }
     }
 
@@ -992,16 +1027,146 @@ private:
     void AtPresent() {
         if (uint32_t what = g_reset.exchange(0)) Reset(what);
         bool toggle = trace::g_toggle.exchange(false);
-        if (trace::Recording()) {
-            const char* why = toggle ? nullptr
-                              : Clock::now() - trace_t0_ > std::chrono::seconds(kTraceSeconds) ? "30 s"
-                              : trace::Written() > kTraceBytes                                  ? "the size cap"
-                              : app::Get().render_percent != trace_percent_                    ? "a render scale change"
-                                                                                                 : "";
-            if (!why || *why) StopTrace(why);
-        } else if (toggle) {
-            StartTrace();
+        bool ring_toggle = trace::g_ring_toggle.exchange(false), save = trace::g_ring_save.exchange(false);
+        auto now = Clock::now();
+        if (ring_toggle) {
+            ring_want_ = !ring_want_;
+            if (ring_want_ && trace::Recording() && !trace_ring_) LOGR("trace: the rolling buffer starts once F4's recording ends");
         }
+        if (trace::Recording()) {
+            TraceFrame(now);
+            TraceCost(now);
+        }
+        // F4's recording
+        if (trace::Recording() && !trace_ring_) {
+            if (save) LOGR("trace: F7 saves the rolling buffer, which is off while F4 records");
+            const char* why = toggle ? nullptr
+                              : now - trace_t0_ > std::chrono::seconds(kTraceSeconds) ? "30 s"
+                              : trace::Written() > kTraceBytes                        ? "the size cap"
+                              : app::Get().render_percent != trace_percent_          ? "a render scale change"
+                                                                                       : "";
+            if (!why || *why) StopTrace(why);
+            return;
+        }
+        // the rolling buffer: let go for F4, when turned off, or when the render scale changes (playback can't follow)
+        if (trace_ring_) {
+            const char* why = toggle                                           ? "F4"
+                              : !ring_want_                                    ? ""
+                              : app::Get().render_percent != trace_percent_ ? "a render scale change"
+                                                                               : nullptr;
+            if (why) StopTrace(*why ? why : nullptr);
+        }
+        if (toggle) {
+            StartTrace(false);
+            return;
+        }
+        if (!trace::Recording()) {
+            if (ring_want_) StartTrace(true);
+            else if (save) LOGR("trace: F7 saves the rolling buffer, which is off: Ctrl+F7 turns it on");
+            return;
+        }
+        if (save) {
+            TraceMark(trace::kMarkUser, 0, now);
+            if (save_at_ == Clock::time_point{}) save_at_ = now + std::chrono::seconds(2);
+            LOGR("trace: F7, the rolling buffer is saved in 2 s");
+        }
+        trace::Mark(-1);
+        if (save_at_ != Clock::time_point{} && now >= save_at_) {
+            trace::SaveRing(app::ExeDir() / "recordings" / TraceName("_ring"), Ns(trace_t0_));
+            TraceSnapshot();
+            seg_t_ = now;
+            save_at_ = {};
+        } else if (now - seg_t_ >= std::chrono::seconds(1)) {
+            trace::Segment(Ns(trace_t0_));
+            TraceSnapshot();
+            seg_t_ = now;
+        }
+    }
+
+    // a title frame's times, and a mark when it came late
+    void TraceFrame(Clock::time_point now) {
+        trace::Perf p;
+        p.ns = Ns(trace_t0_);
+        p.what = trace::kTitleFrame;
+        // shown at once without interpolation; with it, in-between frames show it
+        p.index = interpolate_ ? ~0ull : inner_->FramesShown() - 1 - trace_shown0_;
+        p.render_ms = float(frame_render_ns_ / 1e6);
+        frame_render_ns_ = 0;
+        p.present_ms = interpolate_ ? 0.0f : inner_->LastSwapMs();
+        for (size_t k = 0; k < 6; k++) {
+            uint64_t v = g_wait_total_ns[k].load();
+            p.wait_ms[k] = float((v - wait_base_[k]) / 1e6);
+            wait_base_[k] = v;
+        }
+        trace::Emit(trace::kPerf, &p, sizeof(p));
+        auto period = std::chrono::nanoseconds(1000000000ull / std::max(app::ConsoleRefresh(), 1u));
+        if (last_title_ != Clock::time_point{} && now - last_title_ > period * 3 / 2)
+            TraceMark(trace::kMarkTitleGap,
+                      float(std::chrono::duration<double, std::milli>(now - last_title_).count()), now);
+        last_title_ = now;
+        TraceGpu();
+    }
+
+    // the GPU times the backend has, by frame shown since the recording started
+    void TraceGpu() {
+        gpu_times_.clear();
+        inner_->TakeGpuTimes(gpu_times_);
+        for (const auto& g : gpu_times_) {
+            if (g.frame < trace_shown0_) continue;
+            trace::GpuTime r;
+            r.index = g.frame - trace_shown0_;
+            r.ms = g.ms;
+            trace::Emit(trace::kGpu, &r, sizeof(r));
+        }
+    }
+
+    // a bookmark; a hitch saves the rolling buffer 5 s on with XBE_TRACE_RING_AUTOSAVE=1, at most every 30 s
+    void TraceMark(trace::MarkWhy why, float value, Clock::time_point now) {
+        trace::Bookmark m;
+        m.ns = Ns(trace_t0_);
+        m.why = why;
+        m.value = value;
+        trace::Emit(trace::kMark, &m, sizeof(m));
+        if (why == trace::kMarkUser || !trace_ring_ || !ring_autosave_ || save_at_ != Clock::time_point{}) return;
+        if (last_autosave_ != Clock::time_point{} && now - last_autosave_ < std::chrono::seconds(30)) return;
+        last_autosave_ = now;
+        save_at_ = now + std::chrono::seconds(5);
+        LOGR("trace: a hitch (%s, %.1f ms), the rolling buffer is saved in 5 s",
+             why == trace::kMarkSkip ? "a refresh skipped" : why == trace::kMarkTitleGap ? "title frame gap" : "show gap",
+             value);
+    }
+
+    // what recording costs the render thread, logged every 10 s
+    void TraceCost(Clock::time_point now) {
+        cost_frames_++;
+        double secs = std::chrono::duration<double>(now - cost_window_).count();
+        if (secs < 10) return;
+        uint64_t bytes = trace::Written();
+        char held[96] = "";
+        if (trace_ring_) {
+            trace::RingStats r = trace::RingNow();
+            snprintf(held, sizeof(held), "; holding %.1f s in %.0f MB", r.seconds, double(r.bytes) / 1048576.0);
+        }
+        LOGR("trace: the last %.0f s, %.2f ms a title frame in trace code, %.2f ms hashing shown frames, %.1f MB/s%s",
+             secs, (trace::g_cost_ns - cost_base_) / 1e6 / cost_frames_,
+             (trace::g_hash_ns - hash_base_) / 1e6 / cost_frames_, double(bytes - bytes_base_) / 1048576.0 / secs, held);
+        TraceCostBase(now);
+    }
+    void TraceCostBase(Clock::time_point now) {
+        cost_window_ = now;
+        cost_frames_ = 0;
+        cost_base_ = trace::g_cost_ns;
+        hash_base_ = trace::g_hash_ns;
+        bytes_base_ = trace::Written();
+    }
+
+    static std::string TraceName(const char* suffix) {
+        SYSTEMTIME tm;
+        GetLocalTime(&tm);
+        char name[48];
+        snprintf(name, sizeof(name), "%04u%02u%02u_%02u%02u%02u%s.xtrc", tm.wYear, tm.wMonth, tm.wDay, tm.wHour,
+                 tm.wMinute, tm.wSecond, suffix);
+        return name;
     }
 
     // F5 / F6: half of what a trace's start clears each, to tell which half a fault that a recording's start clears
@@ -1038,14 +1203,17 @@ private:
         }
     }
 
-    void StartTrace() {
-        // nothing kept from before: playback starts from the same nothing
-        inner_->TraceReset();
-        rec_ = shown_ = Frame{};
-        before_.clear();
-        older_.clear();
-        drawn_.clear();
-        groups_.clear();
+    // F4's recording (ring false) or the rolling buffer
+    void StartTrace(bool ring) {
+        if (!ring) {
+            // nothing kept from before: playback starts from the same nothing
+            inner_->TraceReset();
+            rec_ = shown_ = Frame{};
+            before_.clear();
+            older_.clear();
+            drawn_.clear();
+            groups_.clear();
+        }
         trace::Header h;
         h.state_size = sizeof(State);
         h.cmd_size = sizeof(Cmd);
@@ -1069,15 +1237,54 @@ private:
         h.interp = interpolate_;
         h.ring = ring_;
         h.ring_size = kHeaderRing;
-        SYSTEMTIME tm;
-        GetLocalTime(&tm);
-        char name[32];
-        snprintf(name, sizeof(name), "%04u%02u%02u_%02u%02u%02u.xtrc", tm.wYear, tm.wMonth, tm.wDay, tm.wHour,
-                 tm.wMinute, tm.wSecond);
-        if (!trace::Start(app::ExeDir() / "recordings" / name, h)) return;
+        bool ok = false;
+        if (ring) {
+            uint64_t mb = 1024;
+            char v[32];
+            if (DWORD n = GetEnvironmentVariableA("XBE_TRACE_RING_MB", v, sizeof(v)); n && n < sizeof(v))
+                mb = std::max<uint64_t>(std::strtoull(v, nullptr, 10), 64);
+            ok = trace::StartRing(h, kTraceSeconds, mb << 20);
+        } else {
+            ok = trace::Start(app::ExeDir() / "recordings" / TraceName(""), h);
+        }
+        if (!ok) return;
+        trace_ring_ = ring;
         trace_ids_.clear();
         trace_keep_.clear();
-        trace_t0_ = Clock::now();
+        trace_t0_ = seg_t_ = Clock::now();
+        save_at_ = last_title_ = last_show_ = {};
+        skip_streak_ = 0;
+        frame_render_ns_ = 0;
+        for (size_t k = 0; k < 6; k++) wait_base_[k] = g_wait_total_ns[k].load();
+        trace_shown0_ = inner_->FramesShown();
+        inner_->SetGpuTiming(true);
+        gpu_times_.clear();
+        inner_->TakeGpuTimes(gpu_times_);  // from before: not this recording's
+        TraceCostBase(trace_t0_);
+        TraceSnapshot();
+        // guest memory as it is: physical memory and the header ring, which the state's headers point into
+        trace::NoteRead(mem::kContiguousBase, mem::kPhysicalSize);
+        trace::NoteRead(ring_, kHeaderRing);
+        trace::Mark(-1);
+        // the shown frames' hashes cost the most of a recording: the rolling buffer leaves them out
+        if (!ring || ring_hash_) {
+            hashes_.base = trace_shown0_;
+            inner_->SetFrameSink(&hashes_);
+        }
+        if (!ring) LOGR("trace: F4 again stops it, or %u s", kTraceSeconds);
+    }
+
+    // where playback can start: the counters, the render state, gamma and the interpolation switch
+    void TraceSnapshot() {
+        uint64_t c[4] = {};
+        inner_->TraceCounters(c, false);
+        trace::Seg sg;
+        sg.ns = Ns(trace_t0_);
+        sg.presents = c[0];
+        sg.frame = c[1];
+        sg.shown = inner_->FramesShown() - trace_shown0_;
+        sg.interp = interpolate_;
+        trace::Emit(trace::kSeg, &sg, sizeof(sg));
         uint32_t ids[2] = {TraceVs(state_.vs), TracePs(state_.ps)};
         const uint8_t* st = reinterpret_cast<const uint8_t*>(&state_);
         size_t vs_at = At(state_, &state_.vs), vsc_at = At(state_, &state_.vsc);
@@ -1085,18 +1292,14 @@ private:
         if (have_gamma_) trace::Emit(trace::kGamma, gamma_, sizeof(gamma_));
         uint8_t on = interpolate_;
         trace::Emit(trace::kInterp, &on, 1);
-        // guest memory as it is: physical memory and the header ring, which the state's headers point into
-        trace::NoteRead(mem::kContiguousBase, mem::kPhysicalSize);
-        trace::NoteRead(ring_, kHeaderRing);
-        trace::Mark(-1);
-        inner_->SetFrameSink(&hashes_);
-        LOGR("trace: F4 again stops it, or %u s", kTraceSeconds);
     }
 
     void StopTrace(const char* why) {
         inner_->SetFrameSink(nullptr);
-        if (why) LOGR("trace: stopped at %s", why);
+        inner_->SetGpuTiming(false);
+        if (why) LOGR("trace: %s at %s", trace_ring_ ? "rolling buffer let go" : "stopped", why);
         trace::Stop();
+        trace_ring_ = false;
         trace_keep_.clear();
         trace_ids_.clear();
     }
@@ -1152,20 +1355,32 @@ private:
     }
 
     struct HashSink final : FrameSink {
+        uint64_t base = 0;  // FramesShown as the recording started
         void Shown(uint64_t index, const uint8_t* px, uint32_t w, uint32_t h, uint32_t pitch) override {
-            uint64_t v[2] = {index, trace::FrameHash(px, w, h, pitch)};
+            if (index < base) return;
+            uint64_t v[2];
+            {
+                trace::CostScope cost(trace::g_hash_ns);
+                v[0] = index - base;
+                v[1] = trace::FrameHash(px, w, h, pitch);
+            }
             trace::Emit(trace::kHash, v, sizeof(v));
         }
     };
 
 public:
+    struct PlayInfo {
+        uint64_t unshown = 0;            // in-between frames the recording showed that playback could not yet
+        std::vector<GpuTime> gpu;        // playback's own GPU time by frame shown
+    };
     // playback: the trace's records in order, on this thread; shows at the recorded t, or at each of ts after each
     // title frame
     int Play(trace::Reader& rd, FrameSink& sink, int interp, const std::vector<float>& ts, bool sync, bool realtime,
-             bool& stop) {
+             bool& stop, PlayInfo& info) {
         std::unordered_map<uint32_t, std::shared_ptr<VertexShader>> vss;
         std::unordered_map<uint32_t, std::shared_ptr<PixelShader>> pss;
         inner_->SetFrameSink(&sink);
+        inner_->SetGpuTiming(true);
         if (interp >= 0) SetInterp(interp != 0);
         // XBE_TRACE_CAPTURE=n[,m...]: an F3 capture of each of those title frames (needs XBE_CAPTURE_DIR)
         std::vector<uint64_t> captures;
@@ -1208,7 +1423,8 @@ public:
         while (!stop && rd.Next(type, body)) {
             const uint8_t* p = body.data();
             switch (type) {
-                case trace::kMem: trace::ApplyMem(p, body.size()); break;
+                case trace::kMem:
+                case trace::kWrote: trace::ApplyMem(p, body.size()); break;
                 case trace::kOracle: trace::QueueOracle(p, body.size()); break;
                 case trace::kVs: {
                     auto vs = std::make_shared<VertexShader>();
@@ -1292,6 +1508,7 @@ public:
                     if (presented && interpolate_ && shown_.at != Clock::time_point{})
                         for (float t : ts) ShowAt(t);
                     if ((++batches & 15) == 0) Pump(stop);
+                    inner_->TakeGpuTimes(info.gpu);
                     break;
                 }
                 case trace::kShow: {
@@ -1302,15 +1519,21 @@ public:
                         std::memcpy(&ns, p + 4, 8);
                         wait_for(ns);
                     }
-                    if (ts.empty() && interpolate_ && shown_.at != Clock::time_point{}) ShowAt(t);
+                    if (ts.empty() && interpolate_) {
+                        if (shown_.at != Clock::time_point{}) ShowAt(t);
+                        else info.unshown++;  // a saved rolling buffer: no title frame kept yet
+                    }
                     trace::ClearOracles();
+                    inner_->TakeGpuTimes(info.gpu);
                     break;
                 }
-                default: break;  // kHash: the caller's
+                default: break;  // kHash, kSeg, kPerf, kSkip, kGpu, kMark: the caller's
             }
         }
         inner_->DrainFrames();
+        inner_->TakeGpuTimes(info.gpu);
         inner_->SetFrameSink(nullptr);
+        inner_->SetGpuTiming(false);
         return 0;
     }
 
@@ -1336,6 +1559,18 @@ private:
     std::vector<std::shared_ptr<void>> trace_keep_;
     std::vector<uint32_t> trace_vs_, trace_ps_;
     HashSink hashes_;
+    bool trace_ring_ = false;     // the recording running is the rolling buffer
+    bool ring_want_ = false;      // the rolling buffer should run (trace_ring, XBE_TRACE_RING, Ctrl+F7)
+    bool ring_hash_ = false;      // XBE_TRACE_RING_HASH=1: the rolling buffer hashes shown frames too
+    bool ring_autosave_ = false;  // XBE_TRACE_RING_AUTOSAVE=1
+    uint64_t trace_shown0_ = 0;   // FramesShown as the recording started
+    Clock::time_point seg_t_{}, save_at_{}, last_autosave_{}, last_title_{}, last_show_{}, cost_window_{};
+    uint64_t wait_base_[6] = {};
+    uint64_t frame_render_ns_ = 0;  // running the title's batches since its last frame
+    uint32_t skip_streak_ = 0;
+    uint64_t cost_base_ = 0, hash_base_ = 0, bytes_base_ = 0;
+    uint32_t cost_frames_ = 0;
+    std::vector<GpuTime> gpu_times_;
 
     std::unique_ptr<Backend> inner_;
     std::vector<Range> ranges_;
@@ -1419,34 +1654,34 @@ private:
     bool stop_ = false, exited_ = false;
 };
 
-// playback's frames: their hashes against the recording's, a lossless video through ffmpeg when it is on the path
+// playback's frames: hashed, scored for flicker, and sent to ffmpeg for a lossless video when it is on the path
 struct PlaySink final : Backend::FrameSink {
-    std::unordered_map<uint64_t, uint64_t> live;  // the recording's hashes by frame shown
-    FILE* csv = nullptr;
+    struct Row {
+        uint64_t hash = 0;
+        float flicker = -1;  // per mille of the picture flickering, -1 for none (the first and last frames)
+        bool seen = false;
+    };
+    std::vector<Row> rows;  // by frame shown in playback
     FILE* video = nullptr;
     std::wstring video_cmd;
-    uint64_t frames = 0, compared = 0, differ = 0, first_differ = ~0ull;
+    uint64_t frames = 0;
+    // flicker: the last three frames' luminance at a quarter of the size
+    static constexpr int kFlickerLevel = 12;  // in 0..255 luminance, as heat.py had it
+    uint32_t lw = 0, lh = 0;
+    std::vector<uint8_t> luma[3], mask;
+    uint64_t luma_index[3] = {~0ull, ~0ull, ~0ull};
+    // XBE_TRACE_HEAT=n[,m...]: those frames at half size, beside them the same with flickering pixels in magenta
+    std::unordered_set<uint64_t> heat;
+    std::filesystem::path heat_dir;
+    uint32_t hw = 0, hh = 0;
+    std::vector<uint8_t> half[2];
 
     void Shown(uint64_t index, const uint8_t* px, uint32_t w, uint32_t h, uint32_t pitch) override {
-        uint64_t hash = trace::FrameHash(px, w, h, pitch);
         frames++;
-        auto it = live.find(index);
-        const char* match = "";
-        if (it != live.end()) {
-            compared++;
-            match = it->second == hash ? "same" : "differs";
-            if (it->second != hash) {
-                if (!differ) first_differ = index;
-                differ++;
-            }
-        }
-        if (csv) {
-            if (it != live.end())
-                fprintf(csv, "%llu,%016llx,%016llx,%s\n", (unsigned long long)index, (unsigned long long)hash,
-                        (unsigned long long)it->second, match);
-            else
-                fprintf(csv, "%llu,%016llx,,\n", (unsigned long long)index, (unsigned long long)hash);
-        }
+        if (rows.size() <= index) rows.resize(index + 1);
+        rows[index].hash = trace::FrameHash(px, w, h, pitch);
+        rows[index].seen = true;
+        Score(index, px, w, h, pitch);
         if (!video_cmd.empty() && !video) {
             wchar_t size[32];
             swprintf(size, 32, L" -s %ux%u", w, h);
@@ -1458,17 +1693,177 @@ struct PlaySink final : Backend::FrameSink {
         if (video)
             for (uint32_t y = 0; y < h; y++) fwrite(px + size_t(y) * pitch, 1, size_t(w) * 4, video);
     }
+
+    // The frame before this one: its pixels that differ from both neighbours by more than the neighbours differ from
+    // each other. Steady motion and cuts score little; a pixel that flashes for one frame scores.
+    void Score(uint64_t index, const uint8_t* px, uint32_t w, uint32_t h, uint32_t pitch) {
+        if (w / 4 != lw || h / 4 != lh) {
+            lw = w / 4, lh = h / 4;
+            for (auto& i : luma_index) i = ~0ull;
+        }
+        auto& l = luma[index % 3];
+        l.resize(size_t(lw) * lh);
+        for (uint32_t y = 0; y < lh; y++)
+            for (uint32_t x = 0; x < lw; x++) {
+                uint32_t sum = 0;  // four pixels of the 4x4 block
+                for (uint32_t dy = 0; dy < 4; dy += 2) {
+                    const uint8_t* p = px + size_t(y * 4 + dy) * pitch + size_t(x) * 16;
+                    for (int dx = 0; dx < 2; dx++, p += 8) sum += (p[2] * 77u + p[1] * 150u + p[0] * 29u) >> 8;
+                }
+                l[size_t(y) * lw + x] = uint8_t(sum / 4);
+            }
+        luma_index[index % 3] = index;
+        if (!heat.empty()) {
+            hw = w / 2, hh = h / 2;
+            auto& hf = half[index % 2];
+            hf.resize(size_t(hw) * hh * 4);
+            for (uint32_t y = 0; y < hh; y++)
+                for (uint32_t x = 0; x < hw; x++)
+                    std::memcpy(&hf[(size_t(y) * hw + x) * 4], px + size_t(y * 2) * pitch + size_t(x) * 8, 4);
+        }
+        if (index < 2 || luma_index[(index - 2) % 3] != index - 2 || luma_index[(index - 1) % 3] != index - 1) return;
+        const uint8_t* a = luma[(index - 2) % 3].data();
+        const uint8_t* m = luma[(index - 1) % 3].data();
+        const uint8_t* b = l.data();
+        size_t n = size_t(lw) * lh, count = 0;
+        mask.assign(n, 0);
+        for (size_t i = 0; i < n; i++) {
+            int ma = std::abs(m[i] - a[i]), mb = std::abs(m[i] - b[i]), ab = std::abs(b[i] - a[i]);
+            if (std::min(ma, mb) - ab > kFlickerLevel) mask[i] = 1, count++;
+        }
+        float score = n ? float(count * 1000.0 / double(n)) : 0.0f;
+        rows[index - 1].flicker = score;
+        if (!heat.count(index - 1)) return;
+        const auto& hf = half[(index - 1) % 2];
+        std::vector<uint8_t> img(size_t(hw) * 2 * hh * 4);
+        for (uint32_t y = 0; y < hh; y++) {
+            uint8_t* row = &img[size_t(y) * hw * 2 * 4];
+            std::memcpy(row, &hf[size_t(y) * hw * 4], size_t(hw) * 4);
+            std::memcpy(row + size_t(hw) * 4, &hf[size_t(y) * hw * 4], size_t(hw) * 4);
+            for (uint32_t x = 0; x < hw; x++) {
+                uint32_t qx = x / 2, qy = y / 2;
+                if (qx < lw && qy < lh && mask[size_t(qy) * lw + qx]) {
+                    uint8_t* p = row + (size_t(hw) + x) * 4;
+                    p[0] = 255, p[1] = 0, p[2] = 255;
+                }
+            }
+        }
+        wchar_t name[48];
+        swprintf(name, 48, L"heat_frame_%llu.bmp", (unsigned long long)(index - 1));
+        trace::SaveBmp(heat_dir / name, img.data(), hw * 2, hh);
+    }
 };
+
+// the recording's own records: shown frames' hashes, times, GPU times, skipped refreshes and marks
+struct Recorded {
+    std::unordered_map<uint64_t, uint64_t> hashes;  // by frame shown
+    std::vector<trace::Perf> perf;
+    std::unordered_map<uint64_t, float> gpu;
+    std::vector<uint64_t> skips;
+    std::vector<trace::Bookmark> marks;
+    int64_t first_shown = -1;  // the first segment's frames shown before it
+    uint64_t first_ns = 0;
+};
+
+const char* MarkName(uint8_t why) {
+    switch (why) {
+        case trace::kMarkUser: return "F7";
+        case trace::kMarkTitleGap: return "title frame late";
+        case trace::kMarkShowGap: return "in-between frame late";
+        case trace::kMarkSkip: return "refresh skipped";
+        default: return "?";
+    }
+}
+
+// perf.csv's line for a kPerf record, with what joins it
+struct PerfRow {
+    const trace::Perf* p;
+    double gap = 0;          // ms since the last of its kind
+    float gpu = -1;          // ms
+    uint32_t skipped = 0;    // refreshes skipped since the last in-between frame
+    uint64_t title = 0;      // title frames so far
+    double fps = 0;          // frames shown in the second up to it
+    bool late = false;
+    std::string marks, cause;
+};
+
+std::vector<PerfRow> PerfRows(const Recorded& r, const trace::Header& h) {
+    std::vector<PerfRow> rows;
+    rows.reserve(r.perf.size());
+    uint64_t prev[2] = {~0ull, ~0ull}, title = 0;
+    size_t skip = 0;
+    double title_ms = 1000.0 / std::max(h.console_hz, 1u), show_ms = 1000.0 / (h.monitor_hz ? h.monitor_hz : 60);
+    for (const auto& p : r.perf) {
+        PerfRow row{&p};
+        int k = p.what == trace::kInBetween;
+        if (prev[k] != ~0ull) row.gap = double(p.ns - prev[k]) / 1e6;
+        if (k) {
+            while (skip < r.skips.size() && r.skips[skip] <= p.ns) {
+                if (prev[1] == ~0ull || r.skips[skip] > prev[1]) row.skipped++;
+                skip++;
+            }
+        }
+        prev[k] = p.ns;
+        if (!k) title++;
+        row.title = title;
+        if (p.index != ~0ull)
+            if (auto it = r.gpu.find(p.index); it != r.gpu.end()) row.gpu = it->second;
+        row.late = row.gap > (k ? 2 * show_ms : 1.5 * title_ms);
+        if (row.late) {
+            double waits = 0;
+            for (float w : p.wait_ms) waits += w;
+            std::pair<double, const char*> terms[] = {{row.gpu, "GPU"},
+                                                      {p.render_ms, "render thread"},
+                                                      {p.present_ms, "Present blocked"},
+                                                      {waits, "title waiting on the render thread"}};
+            auto top = *std::max_element(std::begin(terms), std::end(terms));
+            row.cause = top.first >= 0.4 * row.gap ? top.second : k ? "other" : "title thread itself";
+        }
+        rows.push_back(row);
+    }
+    // frames shown in the second up to each
+    size_t lo = 0;
+    std::vector<size_t> shown;
+    for (size_t i = 0; i < rows.size(); i++)
+        if (rows[i].p->index != ~0ull) shown.push_back(i);
+    for (size_t j = 0; j < shown.size(); j++) {
+        uint64_t ns = rows[shown[j]].p->ns;
+        while (rows[shown[lo]].p->ns + 1000000000ull <= ns) lo++;
+        rows[shown[j]].fps = double(j - lo + 1);
+    }
+    // each mark on the nearest line
+    if (rows.empty()) return rows;
+    for (const auto& m : r.marks) {
+        auto it = std::lower_bound(rows.begin(), rows.end(), m.ns, [](const PerfRow& x, uint64_t ns) { return x.p->ns < ns; });
+        if (it == rows.end() || (it != rows.begin() && m.ns - std::prev(it)->p->ns < it->p->ns - m.ns)) --it;
+        if (it == rows.end()) continue;
+        if (!it->marks.empty()) it->marks += "+";
+        it->marks += MarkName(m.why);
+    }
+    return rows;
+}
+
+std::string SrtTime(double s) {
+    uint64_t ms = uint64_t(s * 1000.0 + 0.5);
+    char b[32];
+    snprintf(b, sizeof(b), "%02llu:%02llu:%02llu,%03llu", (unsigned long long)(ms / 3600000),
+             (unsigned long long)(ms / 60000 % 60), (unsigned long long)(ms / 1000 % 60), (unsigned long long)(ms % 1000));
+    return b;
+}
 
 }  // namespace
 
 std::unique_ptr<Backend> CreateThreadedBackend(std::unique_ptr<Backend> inner) { return std::make_unique<Threaded>(std::move(inner)); }
 
 // XBE_TRACE_PLAY=<file>, with
-// - XBE_TRACE_OUT: the folder for frames.csv, summary.txt and frames.mkv; the trace's name + "_play" by default
+// - XBE_TRACE_OUT: the folder for frames.csv, perf.csv, summary.txt and frames.mkv; the trace's name + "_play" by
+//   default
 // - XBE_TRACE_INTERP=0/1: interpolation off or on, else as recorded
 // - XBE_TRACE_T=0,0.5,1: after each title frame, a frame shown at each t, else the recording's shows at theirs
 // - XBE_TRACE_VIDEO=0: no video; XBE_TRACE_CROP=w:h:x:y crops it
+// - XBE_TRACE_LABELS=0: no frame numbers and times as the video's subtitles; =burn also writes frames_labeled.mkv
+//   with them in the picture
+// - XBE_TRACE_HEAT=n[,m...]: heat images of those frames: where the flicker score counted pixels
 // - XBE_TRACE_FAST=1: no wait for the GPU after each batch
 // - XBE_TRACE_REALTIME=1: played at the recording's pace, to watch in its window
 // - XBE_TRACE_CAPTURE=n[,m...]: an F3 capture of title frames n, m (with XBE_CAPTURE_DIR set)
@@ -1503,31 +1898,78 @@ int PlayTrace(std::unique_ptr<Backend> inner, const wchar_t* path) {
     }
     bool on = interp >= 0 ? interp == 1 : h.interp != 0;
     PlaySink sink;
-    // a first pass for the recording's hashes, which come a few frames late
+    // a first pass for the recording's own records; hashes and GPU times come a few frames late
+    Recorded rec;
     {
         trace::Reader scan;
         scan.Open(path);
         trace::Rec type;
         std::vector<uint8_t> body;
-        while (scan.Next(type, body))
-            if (type == trace::kHash && body.size() >= 16) {
-                uint64_t v[2];
-                std::memcpy(v, body.data(), 16);
-                sink.live[v[0]] = v[1];
+        while (scan.Next(type, body)) {
+            const uint8_t* p = body.data();
+            switch (type) {
+                case trace::kHash:
+                    if (body.size() >= 16) {
+                        uint64_t v[2];
+                        std::memcpy(v, p, 16);
+                        rec.hashes[v[0]] = v[1];
+                    }
+                    break;
+                case trace::kPerf:
+                    if (body.size() >= sizeof(trace::Perf)) {
+                        rec.perf.emplace_back();
+                        std::memcpy(&rec.perf.back(), p, sizeof(trace::Perf));
+                    }
+                    break;
+                case trace::kGpu:
+                    if (body.size() >= sizeof(trace::GpuTime)) {
+                        trace::GpuTime g;
+                        std::memcpy(&g, p, sizeof(g));
+                        rec.gpu[g.index] = g.ms;
+                    }
+                    break;
+                case trace::kSkip:
+                    if (body.size() >= 8) {
+                        uint64_t ns;
+                        std::memcpy(&ns, p, 8);
+                        rec.skips.push_back(ns);
+                    }
+                    break;
+                case trace::kMark:
+                    if (body.size() >= sizeof(trace::Bookmark)) {
+                        rec.marks.emplace_back();
+                        std::memcpy(&rec.marks.back(), p, sizeof(trace::Bookmark));
+                    }
+                    break;
+                case trace::kSeg:
+                    if (body.size() >= sizeof(trace::Seg) && rec.first_shown < 0) {
+                        trace::Seg sg;
+                        std::memcpy(&sg, p, sizeof(sg));
+                        rec.first_shown = int64_t(sg.shown);
+                        rec.first_ns = sg.ns;
+                    }
+                    break;
+                default: break;
             }
+        }
     }
     // the recording's frames stand for these only when they show the same frames
     bool comparable = ts.empty() && on == (h.interp != 0);
-    if (!comparable) sink.live.clear();
-    sink.csv = _wfopen((out / L"frames.csv").c_str(), L"w");
-    if (sink.csv) fprintf(sink.csv, "frame,hash,live,match\n");
-    if (env(L"XBE_TRACE_VIDEO") != L"0") {
-        uint32_t rate = on ? (h.monitor_hz ? h.monitor_hz : 60) : h.console_hz;
+    uint32_t rate = on ? (h.monitor_hz ? h.monitor_hz : 60) : h.console_hz;
+    bool video = env(L"XBE_TRACE_VIDEO") != L"0";
+    if (video) {
         std::wstring crop = env(L"XBE_TRACE_CROP");
         sink.video_cmd = L"ffmpeg -y -loglevel error -f rawvideo -pix_fmt bgra%SIZE% -r " + std::to_wstring(rate) +
                          L" -i - " + (crop.empty() ? L"" : L"-vf crop=" + crop + L" ") +
                          L"-c:v libx264rgb -qp 0 -preset ultrafast \"" + (out / L"frames.mkv").wstring() + L"\"";
     }
+    for (std::wstring v = env(L"XBE_TRACE_HEAT"); !v.empty();) {
+        size_t c = v.find(L',');
+        sink.heat.insert(std::wcstoull(v.substr(0, c).c_str(), nullptr, 10));
+        v = c == std::wstring::npos ? std::wstring() : v.substr(c + 1);
+    }
+    sink.heat_dir = out;
+    std::wstring labels = env(L"XBE_TRACE_LABELS");
     LOGR("trace: playing %ls, interpolation %s, into %ls", path, on ? "on" : "off", out.c_str());
     trace::g_play = true;
     uint64_t c[4] = {h.presents, h.frame, 0, 0};
@@ -1535,29 +1977,220 @@ int PlayTrace(std::unique_ptr<Backend> inner, const wchar_t* path) {
     inner->TraceCounters(c, true);
     auto t0 = std::chrono::steady_clock::now();
     bool stop = false;
+    Threaded::PlayInfo info;
     {
         Threaded player(std::move(inner), true);
-        player.Play(rd, sink, interp, ts, env(L"XBE_TRACE_FAST") != L"1", env(L"XBE_TRACE_REALTIME") == L"1", stop);
+        player.Play(rd, sink, interp, ts, env(L"XBE_TRACE_FAST") != L"1", env(L"XBE_TRACE_REALTIME") == L"1", stop,
+                    info);
     }
     trace::g_play = false;
     if (sink.video) _pclose(sink.video);
-    if (sink.csv) fclose(sink.csv);
     double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    char summary[256];
-    if (sink.compared)
-        snprintf(summary, sizeof(summary), "%llu frames in %.1f s; %llu compared with the recording, %llu differ%s",
-                 (unsigned long long)sink.frames, secs, (unsigned long long)sink.compared,
-                 (unsigned long long)sink.differ,
-                 sink.differ ? (", the first is frame " + std::to_string(sink.first_differ)).c_str() : "");
-    else
-        snprintf(summary, sizeof(summary), "%llu frames in %.1f s; none compared with the recording%s",
-                 (unsigned long long)sink.frames, secs, comparable ? "" : " (other shows than it had)");
-    LOGR("trace: %s", summary);
-    if (FILE* f = _wfopen((out / L"summary.txt").c_str(), L"w")) {
-        fprintf(f, "%s\n", summary);
+
+    // a playback frame's number in the recording: a saved rolling buffer starts some frames in, and its first
+    // in-between frames can't be drawn before a title frame is kept
+    uint64_t offset = uint64_t(std::max<int64_t>(rec.first_shown, 0)) + (comparable ? info.unshown : 0);
+    std::unordered_map<uint64_t, float> play_gpu;
+    for (const auto& g : info.gpu) play_gpu[g.frame] = g.ms;
+    std::vector<PerfRow> perf = PerfRows(rec, h);
+    std::unordered_map<uint64_t, const PerfRow*> by_index;
+    for (const auto& r : perf)
+        if (r.p->index != ~0ull) by_index[r.p->index] = &r;
+
+    // A frame's flicker score above the median of the frames 3 to 10 away on either side: a flash of a frame or two
+    // stands out, motion over detailed ground that scores for many frames in a row does not
+    std::vector<float> spike(sink.rows.size(), -1);
+    {
+        std::vector<float> around;
+        for (size_t n = 0; n < sink.rows.size(); n++) {
+            if (sink.rows[n].flicker < 0) continue;
+            around.clear();
+            for (size_t j = n >= 10 ? n - 10 : 0; j <= n + 10 && j < sink.rows.size(); j++)
+                if ((j + 3 <= n || j >= n + 3) && sink.rows[j].flicker >= 0) around.push_back(sink.rows[j].flicker);
+            if (around.empty()) continue;
+            std::nth_element(around.begin(), around.begin() + ptrdiff_t(around.size() / 2), around.end());
+            spike[n] = std::max(0.0f, sink.rows[n].flicker - around[around.size() / 2]);
+        }
+    }
+
+    // frames.csv; a saved rolling buffer's frames before the first that matches are its warm-up
+    uint64_t compared = 0, differ = 0, first_differ = ~0ull, warm = 0;
+    bool matched = !h.warm;
+    if (FILE* f = _wfopen((out / L"frames.csv").c_str(), L"w")) {
+        fprintf(f, "frame,hash,live,match,flicker,flicker_spike,gpu_ms,live_frame\n");
+        for (uint64_t n = 0; n < sink.rows.size(); n++) {
+            const PlaySink::Row& r = sink.rows[n];
+            if (!r.seen) continue;
+            uint64_t live_n = n + offset;
+            const char* match = "";
+            char live[24] = "";
+            if (comparable)
+                if (auto it = rec.hashes.find(live_n); it != rec.hashes.end()) {
+                    snprintf(live, sizeof(live), "%016llx", (unsigned long long)it->second);
+                    bool same = it->second == r.hash;
+                    if (!matched && same) matched = true;
+                    if (!matched) {
+                        match = "warm-up";
+                        warm++;
+                    } else {
+                        compared++;
+                        match = same ? "same" : "differs";
+                        if (!same && !differ++) first_differ = n;
+                    }
+                }
+            char flick[16] = "", spk[16] = "", gpu[16] = "";
+            if (r.flicker >= 0) snprintf(flick, sizeof(flick), "%.2f", r.flicker);
+            if (spike[n] >= 0) snprintf(spk, sizeof(spk), "%.2f", spike[n]);
+            if (auto it = play_gpu.find(n); it != play_gpu.end()) snprintf(gpu, sizeof(gpu), "%.3f", it->second);
+            fprintf(f, "%llu,%016llx,%s,%s,%s,%s,%s,%llu\n", (unsigned long long)n, (unsigned long long)r.hash, live,
+                    match, flick, spk, gpu, (unsigned long long)live_n);
+        }
         fclose(f);
     }
-    return sink.differ ? 2 : 0;
+
+    // perf.csv: the recording's times
+    if (!perf.empty())
+        if (FILE* f = _wfopen((out / L"perf.csv").c_str(), L"w")) {
+            fprintf(f, "ns,what,index,play_frame,title_frame,t,gap_ms,fps,render_ms,present_ms,gpu_ms,gpu_pct,"
+                       "wait_readback,wait_resource,wait_fence,wait_flush,wait_copy,wait_frame,skipped_before,late,"
+                       "cause,mark\n");
+            for (const auto& r : perf) {
+                const trace::Perf& p = *r.p;
+                char idx[24] = "", play[24] = "", gpu[16] = "", pct[16] = "";
+                if (p.index != ~0ull) {
+                    snprintf(idx, sizeof(idx), "%llu", (unsigned long long)p.index);
+                    if (p.index >= offset) snprintf(play, sizeof(play), "%llu", (unsigned long long)(p.index - offset));
+                }
+                if (r.gpu >= 0) {
+                    snprintf(gpu, sizeof(gpu), "%.3f", r.gpu);
+                    if (r.gap > 0) snprintf(pct, sizeof(pct), "%.0f", 100.0 * r.gpu / r.gap);
+                }
+                fprintf(f, "%llu,%s,%s,%s,%llu,%.3f,%.3f,%.0f,%.3f,%.3f,%s,%s,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%u,%d,%s,%s\n",
+                        (unsigned long long)p.ns, p.what == trace::kInBetween ? "show" : "title", idx, play,
+                        (unsigned long long)r.title, p.t, r.gap, r.fps, p.render_ms, p.present_ms, gpu, pct,
+                        p.wait_ms[0], p.wait_ms[1], p.wait_ms[2], p.wait_ms[3], p.wait_ms[4], p.wait_ms[5], r.skipped,
+                        r.late ? 1 : 0, r.cause.c_str(), r.marks.c_str());
+            }
+            fclose(f);
+        }
+
+    // the video's subtitles: each frame's numbers and the recording's times
+    if (video && sink.frames && labels != L"0") {
+        std::filesystem::path srt = out / L"frames.srt";
+        if (FILE* f = _wfopen(srt.c_str(), L"w")) {
+            uint64_t entry = 0;
+            for (uint64_t n = 0; n < sink.rows.size(); n++) {
+                if (!sink.rows[n].seen) continue;
+                std::string text = "frame " + std::to_string(n);
+                if (comparable) {
+                    text += "  (recording " + std::to_string(n + offset) + ")";
+                    if (auto it = by_index.find(n + offset); it != by_index.end()) {
+                        const PerfRow& r = *it->second;
+                        char b[200];
+                        snprintf(b, sizeof(b), "  title %llu", (unsigned long long)r.title);
+                        text += b;
+                        if (r.p->what == trace::kInBetween) {
+                            snprintf(b, sizeof(b), "  t %.2f", r.p->t);
+                            text += b;
+                        }
+                        snprintf(b, sizeof(b), "\n%.0f fps  %.1f ms", r.fps, r.gap);
+                        text += b;
+                        if (r.gpu >= 0) {
+                            snprintf(b, sizeof(b), "  GPU %.1f ms (%.0f%%)", r.gpu, r.gap > 0 ? 100.0 * r.gpu / r.gap : 0.0);
+                            text += b;
+                        }
+                        if (r.late) text += "  LATE";
+                        if (r.skipped) text += "  SKIP " + std::to_string(r.skipped);
+                        if (!r.marks.empty()) text += "  [" + r.marks + "]";
+                    }
+                }
+                fprintf(f, "%llu\n%s --> %s\n%s\n\n", (unsigned long long)++entry, SrtTime(double(n) / rate).c_str(),
+                        SrtTime(double(n + 1) / rate).c_str(), text.c_str());
+            }
+            fclose(f);
+            std::wstring cd = L"cd /d \"" + out.wstring() + L"\" && ";
+            _wsystem((cd + L"ffmpeg -y -loglevel error -i frames.mkv -i frames.srt -map 0 -map 1 -c copy -c:s srt "
+                           L"-metadata:s:s:0 title=frame frames_srt.mkv && move /y frames_srt.mkv frames.mkv >nul")
+                         .c_str());
+            if (labels == L"burn")
+                _wsystem((cd + L"ffmpeg -y -loglevel error -i frames.mkv -vf \"subtitles=frames.srt:force_style='FontName="
+                               L"Consolas,FontSize=10,Alignment=7',pad=ceil(iw/2)*2:ceil(ih/2)*2\" -c:v libx264 "
+                               L"-crf 16 -pix_fmt yuv420p frames_labeled.mkv")
+                             .c_str());
+        }
+    }
+
+    // summary.txt
+    std::string summary;
+    char b[512];
+    if (compared || warm)
+        snprintf(b, sizeof(b), "%llu frames in %.1f s; %llu compared with the recording, %llu differ%s",
+                 (unsigned long long)sink.frames, secs, (unsigned long long)compared, (unsigned long long)differ,
+                 differ ? (", the first is frame " + std::to_string(first_differ)).c_str() : "");
+    else
+        snprintf(b, sizeof(b), "%llu frames in %.1f s; none compared with the recording%s", (unsigned long long)sink.frames,
+                 secs, !comparable ? " (other shows than it had)" : rec.hashes.empty() ? " (it has no hashes)" : "");
+    summary += b;
+    if (h.warm) {
+        snprintf(b, sizeof(b), "\na saved rolling buffer, from frame %lld of its recording: playback starts from nothing "
+                               "where the live run did not; %llu frames of warm-up before the first match",
+                 (long long)std::max<int64_t>(rec.first_shown, 0), (unsigned long long)warm);
+        summary += b;
+    }
+    std::string detail;
+    // the frames that flash most against the frames around them
+    {
+        std::vector<std::pair<float, uint64_t>> worst;
+        for (uint64_t n = 0; n < sink.rows.size(); n++)
+            if (spike[n] > 0) worst.push_back({spike[n], n});
+        std::sort(worst.begin(), worst.end(), std::greater<>());
+        if (!worst.empty())
+            detail += "\nflicker spikes, the largest (per mille of the picture above the frames around it; "
+                      "XBE_TRACE_HEAT=n,m shows where):";
+        for (size_t i = 0; i < worst.size() && i < 10; i++) {
+            snprintf(b, sizeof(b), "\n  frame %llu: %.2f (score %.2f)", (unsigned long long)worst[i].second,
+                     worst[i].first, sink.rows[worst[i].second].flicker);
+            detail += b;
+        }
+    }
+    // the latest frames, by kind, and why
+    for (int k = 0; k < 2; k++) {
+        std::vector<const PerfRow*> late;
+        for (const auto& r : perf)
+            if (r.late && (r.p->what == trace::kInBetween) == (k == 1)) late.push_back(&r);
+        std::sort(late.begin(), late.end(), [](const PerfRow* x, const PerfRow* y) { return x->gap > y->gap; });
+        if (late.empty()) continue;
+        snprintf(b, sizeof(b), "\n%s late in the recording: %zu; the latest:", k ? "in-between frames" : "title frames",
+                 late.size());
+        detail += b;
+        for (size_t i = 0; i < late.size() && i < 5; i++) {
+            const PerfRow& r = *late[i];
+            std::string where = r.p->index != ~0ull && r.p->index >= offset
+                                    ? "frame " + std::to_string(r.p->index - offset)
+                                    : "title frame " + std::to_string(r.title);
+            snprintf(b, sizeof(b), "\n  %s at %.2f s: %.1f ms (render %.1f, Present %.1f, GPU %s), %s", where.c_str(),
+                     double(r.p->ns - rec.first_ns) / 1e9, r.gap, r.p->render_ms, r.p->present_ms,
+                     r.gpu >= 0 ? std::to_string(r.gpu).substr(0, 5).c_str() : "-", r.cause.c_str());
+            detail += b;
+        }
+    }
+    if (!rec.marks.empty()) {
+        detail += "\nmarks:";
+        for (const auto& m : rec.marks) {
+            snprintf(b, sizeof(b), "\n  %s at %.2f s", MarkName(m.why), double(int64_t(m.ns - rec.first_ns)) / 1e9);
+            detail += b;
+            if (m.value > 0) {
+                snprintf(b, sizeof(b), " (%.1f ms)", m.value);
+                detail += b;
+            }
+        }
+    }
+    LOGR("trace: %s", summary.c_str());
+    if (FILE* f = _wfopen((out / L"summary.txt").c_str(), L"w")) {
+        fprintf(f, "%s%s\n", summary.c_str(), detail.c_str());
+        fclose(f);
+    }
+    return differ ? 2 : 0;
 }
 
 }  // namespace gpu

@@ -502,6 +502,10 @@ public:
     void SetInterpolation(bool on) override { interp_ = on; }
     void SetFrameSink(FrameSink* sink) override { sink_ = sink; }
     void DrainFrames() override;
+    uint64_t FramesShown() const override { return frames_shown_; }
+    float LastSwapMs() const override { return last_swap_ms_; }
+    void SetGpuTiming(bool on) override;
+    void TakeGpuTimes(std::vector<GpuTime>& out) override;
 
 private:
     struct Frame {
@@ -811,7 +815,25 @@ private:
     FrameSink* sink_ = nullptr;
     std::array<ShownCopy, kFrames + 1> shown_copies_;
     uint32_t shown_next_ = 0;
-    uint64_t shown_index_ = 0;
+    uint64_t frames_shown_ = 0;  // DrawFrame's count: the sink's index, GPU times' frame
+    float last_swap_ms_ = 0;
+    // GPU time per frame shown (GPU traces): a timestamp as each command list begins and as it is submitted
+    static constexpr uint32_t kTsQueries = 4096;  // pairs in flight, at most half of it
+    ComPtr<ID3D12QueryHeap> ts_heap_;
+    ComPtr<ID3D12Resource> ts_rb_;
+    const uint64_t* ts_map_ = nullptr;
+    double ts_freq_ = 0;
+    bool ts_on_ = false;
+    uint32_t ts_next_ = 0;
+    int64_t ts_open_ = -1;  // the list being recorded: its first query, -1 for none
+    uint64_t ts_frame_ = 0;  // the frame shown it counts toward
+    struct TsList {
+        uint32_t q;
+        uint64_t fence, frame;
+    };
+    std::deque<TsList> ts_lists_;
+    uint64_t ts_cur_frame_ = ~0ull;
+    double ts_cur_ms_ = 0;
     void CopyShown(uint32_t bi, D3D12_RESOURCE_STATES& bs);
     void DeliverShown(ShownCopy& c);
     void PollShown();
@@ -1055,11 +1077,26 @@ void D3D12Backend::Begin() {
     cl_->SetGraphicsRootSignature(root_.Get());
     bound_rt_ = bound_ds_ = nullptr;
     binds_ = {};
+    if (ts_on_) {
+        uint32_t q = ts_next_ % kTsQueries;
+        ts_next_ += 2;
+        cl_->EndQuery(ts_heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, q);
+        ts_open_ = q;
+        ts_frame_ = frames_shown_;
+    }
 }
 
 void D3D12Backend::Submit(bool wait) {
     last_vsc_gpu_ = 0;
     last_dc_gpu_ = 0;
+    if (ts_open_ >= 0) {
+        uint32_t q = uint32_t(ts_open_);
+        cl_->EndQuery(ts_heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, q + 1);
+        cl_->ResolveQueryData(ts_heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, q, 2, ts_rb_.Get(), uint64_t(q) * 8);
+        ts_lists_.push_back({q, fence_value_ + 1, ts_frame_});
+        if (ts_lists_.size() > kTsQueries / 2 - 8) ts_lists_.pop_front();  // nobody took them
+        ts_open_ = -1;
+    }
     cl_->Close();
     ID3D12CommandList* lists[] = {cl_.Get()};
     queue_->ExecuteCommandLists(1, lists);
@@ -3653,6 +3690,7 @@ void D3D12Backend::DrawFrame(Target* t, uint32_t bi) {
     if (sink_) CopyShown(bi, bs);
     if (!trace::g_play) RenderUi();
     Transition(bb_[bi].Get(), bs, D3D12_RESOURCE_STATE_PRESENT);
+    frames_shown_++;
 }
 
 void D3D12Backend::ReleaseOldTextures() {
@@ -3782,7 +3820,8 @@ void D3D12Backend::ShowReplay(const Surface& front) {
     bool vsync = app::Get().vsync;
     auto perf_swap = PerfClock::now();
     swap_->Present(vsync ? 1 : 0, !vsync && tearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
-    g_perf.swap += PerfMs(perf_swap);
+    last_swap_ms_ = float(PerfMs(perf_swap));
+    g_perf.swap += last_swap_ms_;
     cl_->Reset(CurrentFrame().alloc.Get(), nullptr);
     Begin();
     CountFps();
@@ -3844,7 +3883,8 @@ void D3D12Backend::PresentFrame(const Surface& front, bool show) {
         bool vsync = app::Get().vsync;
         auto perf_swap = PerfClock::now();
         swap_->Present(vsync ? 1 : 0, !vsync && tearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
-        g_perf.swap += PerfMs(perf_swap);
+        last_swap_ms_ = float(PerfMs(perf_swap));
+        g_perf.swap += last_swap_ms_;
     }
 
     presents_++;
@@ -4205,7 +4245,55 @@ void D3D12Backend::TraceReset() {
     if (ext_) ext_->Reset(*this);
     bound_rt_ = bound_ds_ = nullptr;
     DrainFrames();
-    shown_index_ = 0;
+    frames_shown_ = 0;
+    ts_frame_ = 0;
+    ts_lists_.clear();
+    ts_cur_frame_ = ~0ull;
+}
+
+void D3D12Backend::SetGpuTiming(bool on) {
+    if (on && !ts_heap_) {
+        D3D12_QUERY_HEAP_DESC qd{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, kTsQueries, 0};
+        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_READBACK};
+        D3D12_RESOURCE_DESC bd = BufferDesc(uint64_t(kTsQueries) * 8);
+        UINT64 freq = 0;
+        void* map = nullptr;
+        if (FAILED(dev_->CreateQueryHeap(&qd, IID_PPV_ARGS(&ts_heap_))) ||
+            FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                 nullptr, IID_PPV_ARGS(&ts_rb_))) ||
+            FAILED(queue_->GetTimestampFrequency(&freq)) || !freq || FAILED(ts_rb_->Map(0, nullptr, &map))) {
+            LOGW("d3d12: no GPU timestamps");
+            ts_heap_.Reset();
+            ts_rb_.Reset();
+            return;
+        }
+        ts_map_ = static_cast<const uint64_t*>(map);
+        ts_freq_ = double(freq);
+    }
+    if (!ts_heap_) return;
+    ts_on_ = on;
+    if (!on) {
+        ts_lists_.clear();
+        ts_cur_frame_ = ~0ull;
+    }
+}
+
+// the lists the GPU is done with, summed by the frame shown they count toward; a frame goes out once a list of a
+// later one is done
+void D3D12Backend::TakeGpuTimes(std::vector<GpuTime>& out) {
+    uint64_t done = fence_->GetCompletedValue();
+    while (!ts_lists_.empty() && ts_lists_.front().fence <= done) {
+        TsList l = ts_lists_.front();
+        ts_lists_.pop_front();
+        uint64_t a = ts_map_[l.q], b = ts_map_[l.q + 1];
+        double ms = b > a ? double(b - a) * 1000.0 / ts_freq_ : 0.0;
+        if (l.frame != ts_cur_frame_) {
+            if (ts_cur_frame_ != ~0ull) out.push_back({ts_cur_frame_, float(ts_cur_ms_)});
+            ts_cur_frame_ = l.frame;
+            ts_cur_ms_ = 0;
+        }
+        ts_cur_ms_ += ms;
+    }
 }
 
 void D3D12Backend::TraceCounters(uint64_t* c, bool set) {
@@ -4249,7 +4337,7 @@ void D3D12Backend::CopyShown(uint32_t bi, D3D12_RESOURCE_STATES& bs) {
     cl_->CopyTextureRegion(&dl, 0, 0, 0, &sl, nullptr);
     Transition(bb_[bi].Get(), bs, D3D12_RESOURCE_STATE_RENDER_TARGET);
     c.fence = fence_value_ + 1;  // the next Submit carries it
-    c.index = shown_index_++;
+    c.index = frames_shown_;
     c.w = uint32_t(rd.Width);
     c.h = rd.Height;
     c.pitch = fp.Footprint.RowPitch;

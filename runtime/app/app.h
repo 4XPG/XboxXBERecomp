@@ -32,6 +32,7 @@ struct Settings {
     uint32_t texture_dump_format = 0;  // 0 PNG, 1 DDS
     uint32_t audio_output = 0;         // audio::kOutputAuto, Stereo, Surround or Mono
     std::string join_ip;                   // co-op: a host past the LAN the system link search also asks
+    bool trace_ring = false;  // GPU traces: the last 30 s kept in memory from the start, F7 saves them
 };
 
 Settings& Get();
