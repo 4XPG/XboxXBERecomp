@@ -425,6 +425,17 @@ void Graphics(Settings& s) {
         Save();
     }
     if (RowCheck("Frame interpolation", &s.frame_interpolation, "Frames drawn between the title's at the monitor's refresh; applies at once.")) Save();
+    {
+        const int icaps[] = {60, 120, 144, 240, 0};
+        const char* icap_names[] = {"60", "120", "144", "240", "Unlimited"};
+        int ic = 4;
+        for (int i = 0; i < 5; i++)
+            if (int(s.interp_fps_cap) == icaps[i]) ic = i;
+        if (RowChoice("Interpolated FPS limit", &ic, icap_names, 5, "Paces the frames drawn between the title's when interpolation is on; the monitor's refresh is the usual choice.")) {
+            s.interp_fps_cap = uint32_t(icaps[ic]);
+            Save();
+        }
+    }
     if (RowCheck("Vertical sync", &s.vsync)) Save();
     const int caps[] = {60, 144, 0};
     const char* cap_names[] = {"60", "144", "Unlimited"};
