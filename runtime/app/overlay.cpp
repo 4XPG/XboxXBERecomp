@@ -558,7 +558,16 @@ void Controls(Settings& s) {
             ImGui::PopID();
         }
         ImGui::TableNextColumn();
-        int from = std::min<int>(int(s.pad_map[c]), 15);
+        // the pad map covers the sixteen button controls only: the stick directions have no pad input to remap
+        // onto, and their rows read as the stick itself. (Indexing past pad_map here read into trace_ring and
+        // beyond -- the Controls tab crash.)
+        if (c >= 16) {
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted(kControlLabels[c]);
+            ImGui::PopID();
+            continue;
+        }
+        int from = std::clamp<int>(int(s.pad_map[c]), 0, 15);
         if (ImGui::Button((std::string(kControlLabels[from]) + "###input").c_str(), ImVec2(-1, 0))) ImGui::OpenPopup("##pad");
         if (ImGui::IsItemFocused()) SetHelp("The button on your controller that presses this console input.");
         ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0), ImVec2(FLT_MAX, ImGui::GetFontSize() * 18));

@@ -84,8 +84,10 @@ void Load() {
                 if (id.str() == kControlNames[i]) control = i;
             const toml::array* a = value.as_array();
             if (control >= 0 && a)
-                for (size_t i = 0; i < 2 && i < a->size(); i++)
-                    s.keys[control][i] = KeyFromName((*a)[i].value_or(std::string()));
+                for (size_t i = 0; i < 2 && i < a->size(); i++) {
+                    uint16_t vk = KeyFromName((*a)[i].value_or(std::string()));
+                    s.keys[control][i] = vk < 256 ? vk : 0;  // an unrecognised name binds nothing, never a stray code
+                }
         }
     if (const toml::table* pad = t["gamepad"].as_table())
         for (auto&& [id, value] : *pad) {
@@ -278,6 +280,7 @@ const char* KeyName(uint16_t vk) {
         static const char* kF[] = {"F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12"};
         return kF[vk - 0x70];
     }
+    if (vk >= 256) return "";  // a hand-edited file's stray value must never index past the tables
     if (vk > 32 && vk < 127) {
         static const std::array<std::string, 128> kChars = [] {
             std::array<std::string, 128> a;
