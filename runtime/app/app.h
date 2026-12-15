@@ -146,6 +146,8 @@ struct Option {  // a setting in the settings file, flag or value
     const char* key;
     bool* flag;
     uint32_t* value;
+    const char* label = nullptr;  // the overlay's name for it, the key itself when null
+    const char* help = nullptr;   // the overlay footer's line for it
 };
 struct GameInfo {
     const wchar_t* title;        // window and splash

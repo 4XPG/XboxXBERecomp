@@ -97,7 +97,7 @@ void InstallSection(App& app, ImFont* heading, const Status& st, const std::stri
     Section(built && !app.update ? "Ready to play" : legacy ? "A faster way to play" : "Getting the game ready", heading);
     if (legacy && !busy) {
         ImGui::TextWrapped("This version comes ready-made: your PC only builds the game's own code, in a minute or two, "
-                           "with no build tools to download. Your saves, settings and music are kept, and the game you have "
+                           "with no build tools to download. Your saves and settings are kept, and the game you have "
                            "keeps working until the new one is ready.");
         ImGui::Spacing();
     } else if (!built) {

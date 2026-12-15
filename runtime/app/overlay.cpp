@@ -400,7 +400,6 @@ void Display(Settings& s) {
         }
         ImGui::EndPopup();
     }
-    if (RowCheck("Vertical sync", &s.vsync)) Save();
     if (changed) {
         Save();
         ApplyDisplay();
@@ -462,9 +461,9 @@ void Graphics(Settings& s) {
         Save();
     }
     if (RowCheck("SMAA", &s.smaa, "Smooths the finished frame, HUD included; applies at once.")) Save();
-    if (RowCheck("Show frames a second", &s.show_fps)) Save();
-    if (RowCheck("Custom textures", &s.custom_textures, "Images in textures/replacement beside the exe replace the game's.")) Save();
-    if (RowCheck("Dump textures", &s.dump_textures, "Each texture once into textures/dumps beside the exe.")) Save();
+    if (RowCheck("Show frames per second", &s.show_fps)) Save();
+    if (RowCheck("Custom textures", &s.custom_textures, "Apply replacement textures from textures/replacement folder next to executable.")) Save();
+    if (RowCheck("Dump textures", &s.dump_textures, "Dump all rendered textures once into textures/dumps folder next to executable.")) Save();
 }
 
 void Language(Settings& s) {
@@ -488,11 +487,11 @@ void GameOptions() {
         return;
     }
     for (const Option& o : kGame.options) {
+        const char* name = o.label ? o.label : o.key;
         if (o.flag) {
-            if (RowCheck(o.key, o.flag)) Save();
+            if (RowCheck(name, o.flag, o.help)) Save();
         } else {
-            int v = int(*o.value);
-            if (RowNumber(o.key, o.value)) Save();
+            if (RowNumber(name, o.value, o.help)) Save();
         }
     }
 }

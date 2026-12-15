@@ -1,14 +1,13 @@
 #pragma once
-// Classic Steam's dark olive, shared by the settings window (overlay.cpp) and the launcher (launcher/win/screen.cpp):
-// every colour here, so the two stay one look
+
 #include <imgui.h>
 
 namespace classic {
 
-constexpr ImU32 kWindow = IM_COL32(62, 70, 55, 255), kSide = IM_COL32(46, 52, 41, 255), kHead = IM_COL32(76, 88, 68, 255),
-                kField = IM_COL32(40, 45, 35, 255), kHover = IM_COL32(76, 88, 68, 255), kSelect = IM_COL32(149, 136, 49, 255),
-                kAccent = IM_COL32(196, 181, 80, 255), kText = IM_COL32(216, 222, 211, 255), kDim = IM_COL32(160, 170, 149, 255),
-                kWhite = IM_COL32(255, 255, 255, 255), kLight = IM_COL32(136, 145, 128, 255), kDark = IM_COL32(41, 44, 33, 255),
+constexpr ImU32 kWindow = IM_COL32(50, 60, 100, 255), kSide = IM_COL32(30, 40, 80, 255), kHead = IM_COL32(56, 50, 80, 255),
+                kField = IM_COL32(35, 40, 45, 255), kHover = IM_COL32(45, 75, 100, 255), kSelect = IM_COL32(50, 130, 150, 255),
+                kAccent = IM_COL32(50, 160, 220, 255), kText = IM_COL32(216, 222, 211, 255), kDim = IM_COL32(150, 180, 200, 255),
+                kWhite = IM_COL32(255, 255, 255, 255), kLight = IM_COL32(125, 135, 145, 255), kDark = IM_COL32(33, 41, 44, 255),
                 kGood = IM_COL32(150, 200, 120, 255), kBad = IM_COL32(235, 130, 105, 255);
 
 inline ImVec4 Col(ImU32 c) { return ImGui::ColorConvertU32ToFloat4(c); }
