@@ -588,6 +588,7 @@ void ToggleOverlay() {
     g_bind_control = -1;
     g_focus_first = g_open.load();
     if (ImGui::GetCurrentContext()) ImGui::GetIO().MouseDrawCursor = g_open.load();
+    UpdateCursor();  // opening the settings window shows the cursor even in fullscreen/borderless; closing hides it again there
     LOGR("settings window %s", g_open.load() ? "opened" : "closed");
 }
 

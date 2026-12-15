@@ -93,6 +93,10 @@ void Save();
 void LogSettings();  // every setting, as the settings file has them
 void LogSystem();    // the machine and the settings, at a run's start
 void ApplyDisplay();  // any thread
+// the Windows cursor on the game window: hidden in fullscreen and borderless play, shown in a window and while the
+// settings window is open (UpdateCursor re-decides it; any thread, it only posts to the window thread)
+bool CursorVisible();
+void UpdateCursor();
 void* Monitor();      // the chosen monitor (Settings::monitor), or the primary
 std::vector<std::string> Monitors();  // one name per display, in the order Settings::monitor lists them
 bool OverlayOpen();

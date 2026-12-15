@@ -40,9 +40,11 @@ namespace app {
 namespace {
 
 HWND g_hwnd = nullptr;
-constexpr UINT kApplyDisplay = WM_APP + 1, kOpenWindow = WM_APP + 2;
+constexpr UINT kApplyDisplay = WM_APP + 1, kOpenWindow = WM_APP + 2, kUpdateCursor = WM_APP + 3;
 constexpr UINT_PTR kInputPumpTimer = 100;  // SDL's device state refreshes on this, the window thread
 bool g_mode_changed = false;
+bool g_cursor_hidden = false;  // our ShowCursor count on this window: true once the cursor is hidden here
+void ApplyCursor();  // below, with the window offset from here
 bool g_apply_posted = false;  // a display apply is waiting in the queue or running
 
 // names a crash address: the module it is in, and the guest function when it is recompiled code
@@ -152,6 +154,7 @@ void ApplyNow() {
         SetWindowLongPtrW(g_hwnd, GWL_STYLE, WS_POPUP | visible);
         SetWindowPos(g_hwnd, HWND_NOTOPMOST, m.left, m.top, m.right - m.left, m.bottom - m.top, SWP_FRAMECHANGED);
     }
+    ApplyCursor();
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -202,6 +205,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 PostMessageW(hwnd, kApplyDisplay, 0, 0);
             }
             break;
+        case kUpdateCursor:
+            ApplyCursor();
+            break;
         case kApplyDisplay:
             if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
             ApplyNow();
@@ -217,6 +223,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
+            // hand the cursor back whatever we hid, so other windows are not left without one
+            if (g_cursor_hidden) {
+                while (ShowCursor(TRUE) < 0) {}
+                g_cursor_hidden = false;
+            }
             PostQuitMessage(0);
             return 0;
     }
@@ -247,6 +258,33 @@ std::recursive_mutex& UiLock() {
 }
 
 void ApplyDisplay() { PostMessageW(g_hwnd, kApplyDisplay, 0, 0); }
+
+bool CursorVisible() {
+    return OverlayOpen() || Get().display_mode == DisplayMode::Windowed;
+}
+
+void UpdateCursor() {
+    if (g_hwnd) PostMessageW(g_hwnd, kUpdateCursor, 0, 0);
+}
+
+namespace {
+
+// window thread: keep the counter balanced -- hide once, show once, and only ever for this window's own state.
+// ImGui's own cursor handling (the arrow in windows, the drawn one with the overlay open) still runs per frame;
+// a hidden cursor is one it cannot show either way, and opening the overlay clears the hide first.
+void ApplyCursor() {
+    bool want_visible = CursorVisible();
+    if (want_visible == !g_cursor_hidden) return;
+    if (want_visible) {
+        while (ShowCursor(TRUE) < 0) {}
+        g_cursor_hidden = false;
+    } else {
+        while (ShowCursor(FALSE) >= 0) {}
+        g_cursor_hidden = true;
+    }
+}
+
+}  // namespace
 void OpenGameWindow(bool apply) { SendMessageW(g_hwnd, kOpenWindow, apply, 0); }
 
 namespace {
