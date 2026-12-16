@@ -497,6 +497,10 @@ void GameOptions() {
 }
 void Controls(Settings& s) {
     if (RowCheck("Keyboard plays as controller 1", &s.keyboard)) Save();
+    if (RowCheck("Controllers work in the background", &s.background_input,
+                 "Off: while another window is in front, the game sees its controllers let go and their rumble "
+                 "stops. The keyboard only ever reaches the game while its window is in front."))
+        Save();
     if (RowButton("Default keys")) {
         s.keys = DefaultKeys();
         Save();

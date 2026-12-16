@@ -71,6 +71,7 @@ void Load() {
         if (aspect == kAspects[i]) s.aspect = i;
     s.show_fps = t["show_fps"].value_or(s.show_fps);
     s.keyboard = t["keyboard"].value_or(s.keyboard);
+    s.background_input = t["background_input"].value_or(s.background_input);
     s.language = t["language"].value_or(s.language);
     for (uint32_t i = 0; i < 2; i++) {
         std::string side = i ? "right_stick_" : "left_stick_";
@@ -131,6 +132,7 @@ toml::table Table() {
                   {"show_fps", s.show_fps},
                   {"language", int64_t(s.language)},
                   {"keyboard", s.keyboard},
+                  {"background_input", s.background_input},
                   {"left_stick_deadzone", int64_t(s.stick_deadzone[0])},
                   {"right_stick_deadzone", int64_t(s.stick_deadzone[1])},
                   {"left_stick_sensitivity", int64_t(s.stick_sensitivity[0])},
