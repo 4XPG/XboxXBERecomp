@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "app/app.h"
+#include "app/notice.h"
 #include "core/diag.h"
 #include "core/log.h"
 #include "gpu/backend.h"
@@ -944,6 +945,12 @@ private:
         next_show_ = std::max(next_show_ + period, now);
         // a refresh without a new frame, rather than a backlog the title's frames wait behind
         if (inner_->ShowBehind()) {
+            // Unlimited, there is no refresh to skip: the GPU still has the frame two back, so look again shortly.
+            // Looking at once spun a core, millions of times a second, and filled a trace with skips.
+            if (period == nanoseconds(0)) {
+                next_show_ = now + kBehindRetry;
+                return;
+            }
             StatsNow(now).skipped++;
             if (trace::Recording()) {
                 uint64_t ns = Ns(trace_t0_);
@@ -1042,7 +1049,10 @@ private:
         }
         // F4's recording
         if (trace::Recording() && !trace_ring_) {
-            if (save) LOGR("trace: F7 saves the rolling buffer, which is off while F4 records");
+            if (save) {
+                LOGR("trace: F7 saves the rolling buffer, which is off while F4 records");
+                app::Notify(app::NoticeKind::Failed, "F7: the rolling buffer is off while F4 records");
+            }
             const char* why = toggle ? nullptr
                               : now - trace_t0_ > std::chrono::seconds(kTraceSeconds) ? "30 s"
                               : trace::Written() > kTraceBytes                        ? "the size cap"
@@ -1065,13 +1075,17 @@ private:
         }
         if (!trace::Recording()) {
             if (ring_want_) StartTrace(true);
-            else if (save) LOGR("trace: F7 saves the rolling buffer, which is off: Ctrl+F7 turns it on");
+            else if (save) {
+                LOGR("trace: F7 saves the rolling buffer, which is off: Ctrl+F7 turns it on");
+                app::Notify(app::NoticeKind::Failed, "F7: the rolling buffer is off (Ctrl+F7 turns it on)");
+            }
             return;
         }
         if (save) {
             TraceMark(trace::kMarkUser, 0, now);
             if (save_at_ == Clock::time_point{}) save_at_ = now + std::chrono::seconds(2);
             LOGR("trace: F7, the rolling buffer is saved in 2 s");
+            app::Notify(app::NoticeKind::Info, "F7: saving the rolling buffer in 2 s...");
         }
         trace::Mark(-1);
         if (save_at_ != Clock::time_point{} && now >= save_at_) {
@@ -1612,6 +1626,8 @@ private:
     std::vector<DrawRec> older_;   // the frame before before_'s, what they moved from: how they were moving
     State replay_;
     Clock::time_point next_show_{};
+    // unlimited in-between frames: how soon a show the GPU is behind for is tried again
+    static constexpr std::chrono::microseconds kBehindRetry{500};
     // diagnosis (F5, F6): the in-between frames and the title frames they come between, in windows of 2 s
     struct Stats {
         uint32_t shows = 0, frames = 0, skipped = 0;

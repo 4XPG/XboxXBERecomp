@@ -21,6 +21,7 @@
 #include <backends/imgui_impl_win32.h>
 
 #include "app/app.h"
+#include "app/pace_watch.h"
 #include "core/input.h"
 #include "core/log.h"
 #include "gpu/backend.h"
@@ -327,16 +328,23 @@ void Pace() {
     uint32_t cap = Get().frame_interpolation ? kFpsCapConsole : Get().fps_cap;
     if (cap == kFpsCapRefresh) cap = RefreshRate();
     if (cap == kFpsCapConsole) cap = ConsoleRefresh();
+    pacewatch::Enter(cap);
     auto now = clock::now();
     if (!cap) {
         next = now;
+        pacewatch::Leave({});
         return;
     }
     auto period = std::chrono::nanoseconds(1000000000ull / cap);
     next += period;
     if (next < now - period) next = now;
-    while (clock::now() + std::chrono::milliseconds(2) < next) Sleep(1);
+    while (clock::now() + std::chrono::milliseconds(2) < next) {
+        auto asleep = clock::now();
+        Sleep(1);
+        pacewatch::Slept(clock::now() - asleep);
+    }
     while (clock::now() < next) std::this_thread::yield();
+    pacewatch::Leave(clock::now() - next);
 }
 
 // XBE_TRACE_PLAY: a GPU trace played back without the game, in a window of the recording's size

@@ -30,6 +30,7 @@
 #include <backends/imgui_impl_win32.h>
 
 #include "app/app.h"
+#include "app/notice.h"
 #include "core/diag.h"
 #include "core/log.h"
 #include "kernel/memory.h"
@@ -4063,6 +4064,7 @@ void D3D12Backend::RenderUi() {
     ImGui_ImplDX12_NewFrame();
     ImGui_ImplWin32_NewFrame();
     ImGui::NewFrame();
+    app::DrawNotices();
     if (app::kGame.ui) app::kGame.ui(fps_);
     app::DrawOverlay(fps_);
     ImGui::Render();
