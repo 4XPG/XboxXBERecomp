@@ -11,6 +11,7 @@
 #include <thread>
 #include <unordered_map>
 
+#include "app/notice.h"
 #include "core/log.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
@@ -215,6 +216,8 @@ struct Writer {
         FILE* o = _wfopen(to.c_str(), L"wb");
         if (!o) {
             LOGE("trace: could not write %s", to.string().c_str());
+            app::Notify(app::NoticeKind::Failed, "Rolling buffer NOT saved: could not open %s",
+                        to.filename().string().c_str());
             return;
         }
         uint64_t bytes = 0;
@@ -256,7 +259,18 @@ struct Writer {
                     marks.push_back(double(int64_t(mk.ns - first.ns)) / 1e9);
                 });
             }
-        fclose(o);
+        // a full disk: fwrite fails quietly, so ask before calling it saved
+        bool failed = ferror(o) != 0;
+        failed |= fclose(o) != 0;
+        if (failed) {
+            LOGE("trace: %s not written whole (disk full?)", to.string().c_str());
+            app::Notify(app::NoticeKind::Failed, "Rolling buffer NOT saved: %s not written whole (disk full?)",
+                        to.filename().string().c_str());
+            return;
+        }
+        double seconds = double(segs.back().end_ns - first.ns) / 1e9;
+        app::Notify(app::NoticeKind::Done, "Saved %s (%.1f s, %.0f MB)", to.filename().string().c_str(), seconds,
+                    double(bytes) / 1048576.0);
         std::string at;
         for (size_t i = 0; i < marks.size() && i < 12; i++) {
             char b[24];
@@ -264,8 +278,8 @@ struct Writer {
             at += b;
         }
         if (marks.size() > 12) at += ", ...";
-        LOGR("trace: rolling buffer saved to %s, %.1f s, %.1f MB; %zu marks%s%s", to.string().c_str(),
-             double(segs.back().end_ns - first.ns) / 1e9, double(bytes) / 1048576.0, marks.size(),
+        LOGR("trace: rolling buffer saved to %s, %.1f s, %.1f MB; %zu marks%s%s", to.string().c_str(), seconds,
+             double(bytes) / 1048576.0, marks.size(),
              marks.empty() ? "" : " at ", at.c_str());
     }
 
@@ -312,6 +326,8 @@ bool Start(const std::filesystem::path& path, const Header& h) {
     FILE* f = _wfopen(path.c_str(), L"wb");
     if (!f) {
         LOGE("trace: could not write %s", path.string().c_str());
+        app::Notify(app::NoticeKind::Failed, "GPU trace NOT started: could not open %s",
+                    path.filename().string().c_str());
         return false;
     }
     Open(h);
@@ -319,6 +335,7 @@ bool Start(const std::filesystem::path& path, const Header& h) {
     g_w->path = path;
     Begin();
     LOGR("trace: recording to %s", path.string().c_str());
+    app::Notify(app::NoticeKind::Info, "Recording a GPU trace (F4 stops it)");
     return true;
 }
 
@@ -332,6 +349,7 @@ bool StartRing(const Header& h, uint32_t seconds, uint64_t bytes) {
     Begin();
     LOGR("trace: rolling buffer on, the last %u s (at most %.0f MB); F7 saves it, Ctrl+F7 turns it off", seconds,
          double(bytes) / 1048576.0);
+    app::Notify(app::NoticeKind::Info, "Rolling buffer on: F7 saves the last %u s", seconds);
     return true;
 }
 
@@ -365,9 +383,19 @@ void Stop() {
     g_w->thread.join();
     if (g_w->ring) {
         LOGR("trace: rolling buffer off");
+        app::Notify(app::NoticeKind::Info, "Rolling buffer off");
     } else {
-        fclose(g_w->f);
-        LOGR("trace: %s written, %.1f MB", g_w->path.string().c_str(), double(g_w->written) / 1048576.0);
+        bool failed = ferror(g_w->f) != 0;
+        failed |= fclose(g_w->f) != 0;
+        std::string name = g_w->path.filename().string();
+        double mb = double(g_w->written) / 1048576.0;
+        if (failed) {
+            LOGE("trace: %s not written whole (disk full?)", g_w->path.string().c_str());
+            app::Notify(app::NoticeKind::Failed, "GPU trace NOT saved whole: %s (disk full?)", name.c_str());
+        } else {
+            LOGR("trace: %s written, %.1f MB", g_w->path.string().c_str(), mb);
+            app::Notify(app::NoticeKind::Done, "Saved %s (%.0f MB)", name.c_str(), mb);
+        }
     }
     delete g_w;
     g_w = nullptr;
