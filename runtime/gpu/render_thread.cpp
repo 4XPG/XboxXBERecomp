@@ -944,6 +944,12 @@ private:
         next_show_ = std::max(next_show_ + period, now);
         // a refresh without a new frame, rather than a backlog the title's frames wait behind
         if (inner_->ShowBehind()) {
+            // Unlimited, there is no refresh to skip: the GPU still has the frame two back, so look again shortly.
+            // Looking at once spun a core, millions of times a second, and filled a trace with skips.
+            if (period == nanoseconds(0)) {
+                next_show_ = now + kBehindRetry;
+                return;
+            }
             StatsNow(now).skipped++;
             if (trace::Recording()) {
                 uint64_t ns = Ns(trace_t0_);
@@ -1612,6 +1618,8 @@ private:
     std::vector<DrawRec> older_;   // the frame before before_'s, what they moved from: how they were moving
     State replay_;
     Clock::time_point next_show_{};
+    // unlimited in-between frames: how soon a show the GPU is behind for is tried again
+    static constexpr std::chrono::microseconds kBehindRetry{500};
     // diagnosis (F5, F6): the in-between frames and the title frames they come between, in windows of 2 s
     struct Stats {
         uint32_t shows = 0, frames = 0, skipped = 0;
