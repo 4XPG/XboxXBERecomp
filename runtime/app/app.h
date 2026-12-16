@@ -69,6 +69,7 @@ struct Settings {
     bool dump_textures = false;      // each texture once into textures\dumps\ beside the exe
     uint32_t texture_dump_format = 0;  // 0 PNG, 1 DDS
     uint32_t audio_output = 0;         // audio::kOutputAuto, Stereo, Surround or Mono
+    bool mute_in_background = false;   // the sound fades out while another program's window is in front
     std::string join_ip;                   // co-op: a host past the LAN the system link search also asks
     uint32_t monitor = 0;            // 0 the primary display, n the nth display Windows lists
     uint32_t aspect = 0;             // 0 from the screen's shape, 1 4:3, 2 16:9 (held from the boot, as the title reads it then)

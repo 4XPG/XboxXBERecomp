@@ -466,6 +466,13 @@ void Graphics(Settings& s) {
     if (RowCheck("Dump textures", &s.dump_textures, "Dump all rendered textures once into textures/dumps folder next to executable.")) Save();
 }
 
+void Audio(Settings& s) {
+    if (RowCheck("Mute in the background", &s.mute_in_background,
+                 "The sound fades out while another window is in front, and back in on return. The game keeps "
+                 "running either way."))
+        Save();
+}
+
 void Language(Settings& s) {
     if (kGame.languages.empty()) return;
     static const char* kNames[] = {"", "English", "Japanese", "Deutsch", "Francais", "Espanol", "Italiano", "Korean", "Chinese", "Portugues"};
@@ -704,7 +711,7 @@ struct Page {
 };
 const std::vector<Page>& Pages() {
     static const std::vector<Page> pages = [] {
-        std::vector<Page> p = {{"Display", Display}, {"Graphics", Graphics}, {"Game", [](Settings&) { GameOptions(); }}};
+        std::vector<Page> p = {{"Display", Display}, {"Graphics", Graphics}, {"Audio", Audio}, {"Game", [](Settings&) { GameOptions(); }}};
         p.push_back({"Controls", Controls});
         p.push_back({"Quit", [](Settings&) { QuitPage(); }});
         return p;

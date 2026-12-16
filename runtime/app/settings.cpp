@@ -65,6 +65,7 @@ void Load() {
     s.join_ip = t["join_ip"].value_or(s.join_ip);
     s.trace_ring = t["trace_ring"].value_or(s.trace_ring);
     s.audio_output = std::min(t["audio_output"].value_or(s.audio_output), audio::kOutputMono);
+    s.mute_in_background = t["mute_in_background"].value_or(s.mute_in_background);
     s.monitor = t["monitor"].value_or(s.monitor);
     std::string aspect = t["aspect_ratio"].value_or(std::string(kAspects[std::min(s.aspect, 2u)]));
     for (uint32_t i = 0; i < 3; i++)
@@ -127,6 +128,7 @@ toml::table Table() {
                   {"texture_dump_format", int64_t(s.texture_dump_format)},
                   {"join_ip", s.join_ip},
                   {"audio_output", int64_t(s.audio_output)},
+                  {"mute_in_background", s.mute_in_background},
                   {"monitor", int64_t(s.monitor)},
                   {"aspect_ratio", kAspects[std::min(s.aspect, 2u)]},
                   {"show_fps", s.show_fps},
