@@ -253,6 +253,12 @@ int Instance() {
 
 void* Window() { return g_hwnd; }
 
+bool Foreground() {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    return pid == GetCurrentProcessId();
+}
+
 std::recursive_mutex& UiLock() {
     static std::recursive_mutex m;
     return m;

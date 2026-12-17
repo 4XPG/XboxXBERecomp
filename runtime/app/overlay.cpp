@@ -272,6 +272,14 @@ Bind RowBind(const char* label, const std::string& value, bool waiting, const ch
     return out;
 }
 
+// a value other settings decide for now: shown dimmed, its help saying why, and not changed here
+void RowFixed(const char* label, const char* value, const char* help) {
+    Row r = RowBegin(label, help);
+    Field(r.value);
+    ImVec2 size = ImGui::CalcTextSize(value);
+    ImGui::GetWindowDrawList()->AddText(r.value.GetCenter() - size * 0.5f, kDim, value);
+}
+
 bool RowButton(const char* label, const char* value = nullptr, const char* help = nullptr) {
     Row r = RowBegin(label, help);
     if (value) ValueText(r, value, 1.0f);
@@ -425,25 +433,48 @@ void Graphics(Settings& s) {
     }
     if (RowCheck("Frame interpolation", &s.frame_interpolation, "Frames drawn between the title's at the monitor's refresh; applies at once.")) Save();
     {
-        const int icaps[] = {60, 120, 144, 240, 0};
-        const char* icap_names[] = {"60", "120", "144", "240", "Unlimited"};
-        int ic = 4;
-        for (int i = 0; i < 5; i++)
-            if (int(s.interp_fps_cap) == icaps[i]) ic = i;
-        if (RowChoice("Interpolated FPS limit", &ic, icap_names, 5, "Paces the frames drawn between the title's when interpolation is on; the monitor's refresh is the usual choice.")) {
-            s.interp_fps_cap = uint32_t(icaps[ic]);
+        std::vector<uint32_t> icaps = {kFpsCapRefresh, 60, 120, 144, 240, 0};
+        std::vector<std::string> inames = {"Refresh rate", "60", "120", "144", "240", "Unlimited"};
+        // a value from settings.toml the list lacks: shown as itself until another is picked
+        if (std::find(icaps.begin(), icaps.end(), s.interp_fps_cap) == icaps.end()) {
+            icaps.push_back(s.interp_fps_cap);
+            inames.push_back(std::to_string(s.interp_fps_cap));
+        }
+        std::vector<const char*> icnames;
+        for (const auto& n : inames) icnames.push_back(n.c_str());
+        int ic = int(std::find(icaps.begin(), icaps.end(), s.interp_fps_cap) - icaps.begin());
+        if (!s.frame_interpolation)
+            RowFixed("Interpolated FPS limit", icnames[ic], "Applies only with frame interpolation on.");
+        else if (RowChoice("Interpolated FPS limit", &ic, icnames.data(), int(icnames.size()),
+                           "Paces the frames drawn between the game's; Refresh rate is the usual choice.")) {
+            s.interp_fps_cap = icaps[ic];
             Save();
         }
     }
     if (RowCheck("Vertical sync", &s.vsync)) Save();
-    const int caps[] = {60, 144, 0};
-    const char* cap_names[] = {"60", "144", "Unlimited"};
-    int c = 0;
-    for (int i = 0; i < 3; i++)
-        if (int(s.fps_cap) == caps[i]) c = i;
-    if (RowChoice("Max frame rate", &c, cap_names, 3, "The console's own pace (50 Hz for this release) under it; the cap only limits.")) {
-        s.fps_cap = uint32_t(caps[c]);
-        Save();
+    // fps_cap paces the title itself, and only without interpolation: a title that counts time in frames runs
+    // faster at anything but the console's rate
+    {
+        std::string console = "Console (" + std::to_string(ConsoleRefresh()) + ")";
+        if (s.frame_interpolation) {
+            RowFixed("Max frame rate", console.c_str(), "Frame interpolation keeps the game at Console; this applies with it off.");
+        } else {
+            std::vector<uint32_t> caps = {kFpsCapConsole, 60, 144, 0};
+            std::vector<std::string> names = {console, "60", "144", "Unlimited"};
+            // a value from settings.toml the list lacks: shown as itself until another is picked
+            if (std::find(caps.begin(), caps.end(), s.fps_cap) == caps.end()) {
+                caps.push_back(s.fps_cap);
+                names.push_back(s.fps_cap == kFpsCapRefresh ? "Refresh rate" : std::to_string(s.fps_cap));
+            }
+            std::vector<const char*> cnames;
+            for (const auto& n : names) cnames.push_back(n.c_str());
+            int c = int(std::find(caps.begin(), caps.end(), s.fps_cap) - caps.begin());
+            if (RowChoice("Max frame rate", &c, cnames.data(), int(cnames.size()),
+                          "The game's speed: it counts time in frames, so only Console plays at the real pace.")) {
+                s.fps_cap = caps[c];
+                Save();
+            }
+        }
     }
     const int anisos[] = {0, 2, 4, 8, 16};
     const char* aniso_names[] = {"As the game asks", "2x", "4x", "8x", "16x"};
@@ -464,6 +495,13 @@ void Graphics(Settings& s) {
     if (RowCheck("Show frames per second", &s.show_fps)) Save();
     if (RowCheck("Custom textures", &s.custom_textures, "Apply replacement textures from textures/replacement folder next to executable.")) Save();
     if (RowCheck("Dump textures", &s.dump_textures, "Dump all rendered textures once into textures/dumps folder next to executable.")) Save();
+}
+
+void Audio(Settings& s) {
+    if (RowCheck("Mute in the background", &s.mute_in_background,
+                 "The sound fades out while another window is in front, and back in on return. The game keeps "
+                 "running either way."))
+        Save();
 }
 
 void Language(Settings& s) {
@@ -497,6 +535,10 @@ void GameOptions() {
 }
 void Controls(Settings& s) {
     if (RowCheck("Keyboard plays as controller 1", &s.keyboard)) Save();
+    if (RowCheck("Controllers work in the background", &s.background_input,
+                 "Off: while another window is in front, the game sees its controllers let go and their rumble "
+                 "stops. The keyboard only ever reaches the game while its window is in front."))
+        Save();
     if (RowButton("Default keys")) {
         s.keys = DefaultKeys();
         Save();
@@ -700,7 +742,7 @@ struct Page {
 };
 const std::vector<Page>& Pages() {
     static const std::vector<Page> pages = [] {
-        std::vector<Page> p = {{"Display", Display}, {"Graphics", Graphics}, {"Game", [](Settings&) { GameOptions(); }}};
+        std::vector<Page> p = {{"Display", Display}, {"Graphics", Graphics}, {"Audio", Audio}, {"Game", [](Settings&) { GameOptions(); }}};
         p.push_back({"Controls", Controls});
         p.push_back({"Quit", [](Settings&) { QuitPage(); }});
         return p;

@@ -65,12 +65,14 @@ void Load() {
     s.join_ip = t["join_ip"].value_or(s.join_ip);
     s.trace_ring = t["trace_ring"].value_or(s.trace_ring);
     s.audio_output = std::min(t["audio_output"].value_or(s.audio_output), audio::kOutputMono);
+    s.mute_in_background = t["mute_in_background"].value_or(s.mute_in_background);
     s.monitor = t["monitor"].value_or(s.monitor);
     std::string aspect = t["aspect_ratio"].value_or(std::string(kAspects[std::min(s.aspect, 2u)]));
     for (uint32_t i = 0; i < 3; i++)
         if (aspect == kAspects[i]) s.aspect = i;
     s.show_fps = t["show_fps"].value_or(s.show_fps);
     s.keyboard = t["keyboard"].value_or(s.keyboard);
+    s.background_input = t["background_input"].value_or(s.background_input);
     s.language = t["language"].value_or(s.language);
     for (uint32_t i = 0; i < 2; i++) {
         std::string side = i ? "right_stick_" : "left_stick_";
@@ -126,11 +128,13 @@ toml::table Table() {
                   {"texture_dump_format", int64_t(s.texture_dump_format)},
                   {"join_ip", s.join_ip},
                   {"audio_output", int64_t(s.audio_output)},
+                  {"mute_in_background", s.mute_in_background},
                   {"monitor", int64_t(s.monitor)},
                   {"aspect_ratio", kAspects[std::min(s.aspect, 2u)]},
                   {"show_fps", s.show_fps},
                   {"language", int64_t(s.language)},
                   {"keyboard", s.keyboard},
+                  {"background_input", s.background_input},
                   {"left_stick_deadzone", int64_t(s.stick_deadzone[0])},
                   {"right_stick_deadzone", int64_t(s.stick_deadzone[1])},
                   {"left_stick_sensitivity", int64_t(s.stick_sensitivity[0])},

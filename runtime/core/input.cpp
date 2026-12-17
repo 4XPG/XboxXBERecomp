@@ -23,6 +23,9 @@ SDL_Gamepad* g_pads[4] = {};
 // Back + Start held on a port: next to opening the settings window, the press stays from the game until let go
 uint32_t g_swallow[4] = {};
 uint32_t g_held_controls[4] = {};  // what each port is holding now (HeldControls reads the union)
+// the game asks for rumble by port; in the background the motors stop, and the last asked for starts again on return
+std::pair<uint16_t, uint16_t> g_rumble[4] = {};
+bool g_background = false;
 
 void AddPad(SDL_JoystickID id) {
     for (SDL_Gamepad* pad : g_pads)
@@ -41,6 +44,19 @@ void RemovePad(SDL_JoystickID id) {
         g_pads[i] = nullptr;
         LOGI("input: controller %d unplugged", i + 1);
     }
+}
+
+// another program's window is in front and the controllers are not to play there (Settings::background_input)
+bool InBackground() { return !app::Get().background_input && !app::Foreground(); }
+
+// under g_lock: the motors stop going into the background and take up the game's last request coming back
+void SetBackground(bool background) {
+    if (background == g_background) return;
+    g_background = background;
+    LOGR("input: %s", background ? "in the background, controllers read as let go" : "in front, controllers play");
+    for (int i = 0; i < 4; i++)
+        if (g_pads[i])
+            SDL_RumbleGamepad(g_pads[i], background ? 0 : g_rumble[i].first, background ? 0 : g_rumble[i].second, 0);
 }
 
 // guest threads only read gamepad state; SDL_PumpEvents must stay on the main thread (called in Init)
@@ -112,11 +128,15 @@ Pad Poll(int port) {
     Pad p;
     float out[24] = {};  // one level per control (app::Control), from the pad, remapped below
     const app::Settings& s = app::Get();
+    bool background = InBackground();
     {
         std::lock_guard lock(g_lock);
         UpdatePads();
-        if (SDL_Gamepad* pad = port >= 0 && port < 4 ? g_pads[port] : nullptr) {
-            p.connected = true;
+        SetBackground(background);
+        // in the background a controller stays plugged in (the game would stop for a missing one), all let go
+        SDL_Gamepad* pad = port >= 0 && port < 4 ? g_pads[port] : nullptr;
+        p.connected = pad != nullptr;
+        if (pad && !background) {
             constexpr SDL_GamepadButton kButtons[] = {
                 SDL_GAMEPAD_BUTTON_DPAD_UP,   SDL_GAMEPAD_BUTTON_DPAD_DOWN,  SDL_GAMEPAD_BUTTON_DPAD_LEFT,
                 SDL_GAMEPAD_BUTTON_DPAD_RIGHT, SDL_GAMEPAD_BUTTON_START,     SDL_GAMEPAD_BUTTON_BACK,
@@ -229,8 +249,12 @@ uint16_t HeldOnAnyController() {
 // the motors run until set again
 void Rumble(int port, uint16_t left, uint16_t right) {
     if (app::kGame.rumble) app::kGame.rumble(port, left, right);
+    bool background = InBackground();
     std::lock_guard lock(g_lock);
-    if (port >= 0 && port < 4 && g_pads[port]) SDL_RumbleGamepad(g_pads[port], left, right, 0);
+    if (port < 0 || port >= 4) return;
+    g_rumble[port] = {left, right};
+    SetBackground(background);
+    if (g_pads[port] && !background) SDL_RumbleGamepad(g_pads[port], left, right, 0);
 }
 
 }  // namespace input

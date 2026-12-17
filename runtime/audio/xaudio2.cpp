@@ -9,6 +9,7 @@
 #include <mmreg.h>
 #include <xaudio2.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <future>
@@ -16,6 +17,7 @@
 #include <thread>
 #include <vector>
 
+#include "app/app.h"
 #include "audio/audio.h"
 #include "core/log.h"
 
@@ -183,6 +185,30 @@ std::optional<Output> Open() {
     return out;
 }
 
+// Settings::mute_in_background: while another program's window is in front the output fades to silence over 50 ms,
+// and back in on return. The mix itself runs on, so the title's sounds keep their time.
+class BackgroundMute {
+public:
+    void Apply(float* b, uint32_t frames) {
+        bool mute = app::Get().mute_in_background && !app::Foreground();
+        if (mute != muted_) {
+            muted_ = mute;
+            LOGR("audio: %s", mute ? "muted in the background" : "playing, in front");
+        }
+        float target = mute ? 0.0f : 1.0f;
+        if (gain_ == 1.0f && target == 1.0f) return;
+        constexpr float kStep = 1.0f / (kRate / 20);  // 50 ms from full to silent
+        for (uint32_t f = 0; f < frames; f++) {
+            gain_ = target > gain_ ? std::min(target, gain_ + kStep) : std::max(target, gain_ - kStep);
+            for (uint32_t c = 0; c < kChannels; c++) b[f * kChannels + c] *= gain_;
+        }
+    }
+
+private:
+    bool muted_ = false;
+    float gain_ = 1.0f;
+};
+
 // with no device the mix still runs at its rate, so the title's sounds play out and end
 void RenderUnheard(const std::function<void(float*, uint32_t)>& render) {
     std::vector<float> buf(kFrames * kChannels);
@@ -202,6 +228,7 @@ void Pump(Output& out, const std::function<void(float*, uint32_t)>& render) {
     constexpr uint32_t kSlots = kMaxQueued + 1;
     std::vector<float> bufs(kSlots * kFrames * kChannels);
     uint32_t depth = kMinQueued;
+    BackgroundMute mute;
     for (uint32_t n = 0;;) {
         if (g_device.lost) return;
         if (g_mode_changed.exchange(false)) ApplyMatrix(out);
@@ -218,6 +245,7 @@ void Pump(Output& out, const std::function<void(float*, uint32_t)>& render) {
         }
         float* b = &bufs[(n % kSlots) * kFrames * kChannels];
         render(b, kFrames);
+        mute.Apply(b, kFrames);
         XAUDIO2_BUFFER xb{};
         xb.AudioBytes = kFrames * kChannels * sizeof(float);
         xb.pAudioData = reinterpret_cast<const BYTE*>(b);

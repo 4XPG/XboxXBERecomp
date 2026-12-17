@@ -69,12 +69,16 @@ struct Settings {
     bool dump_textures = false;      // each texture once into textures\dumps\ beside the exe
     uint32_t texture_dump_format = 0;  // 0 PNG, 1 DDS
     uint32_t audio_output = 0;         // audio::kOutputAuto, Stereo, Surround or Mono
+    bool mute_in_background = false;   // the sound fades out while another program's window is in front
     std::string join_ip;                   // co-op: a host past the LAN the system link search also asks
     uint32_t monitor = 0;            // 0 the primary display, n the nth display Windows lists
     uint32_t aspect = 0;             // 0 from the screen's shape, 1 4:3, 2 16:9 (held from the boot, as the title reads it then)
     bool show_fps = false;           // frames a second in a corner
     uint32_t language = 1;           // the console's language (XC_LANGUAGE, GameInfo::languages), at the next start
     bool keyboard = true;            // the keyboard drives controller 1 (the game's pad hook reads the keys below)
+    // controllers keep playing while another program's window is in front; off, they read as let go and stop rumbling
+    // until the game is in front again (the keyboard only ever reaches the window in front)
+    bool background_input = false;
     // a controller's sticks, left [0] and right [1], before the game reads them: a round dead zone (percent of the throw
     // from the centre that reads as centred, the rest stretched to the full throw; the game's own dead zone still
     // follows) and a sensitivity (percent: 50 gives half the deflection, so half the turning speed at full throw)
@@ -99,6 +103,8 @@ bool CursorVisible();
 void UpdateCursor();
 void* Monitor();      // the chosen monitor (Settings::monitor), or the primary
 std::vector<std::string> Monitors();  // one name per display, in the order Settings::monitor lists them
+// a window of this process is in front (the game window, or a message box over it); any thread
+bool Foreground();
 bool OverlayOpen();
 void ToggleOverlay();        // the settings window (F1, or Back + Start on a pad)
 void DrawOverlay(double fps);  // the fps counter and the settings window, inside the ImGui frame
