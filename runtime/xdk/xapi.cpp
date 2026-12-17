@@ -63,7 +63,7 @@ HLE_STDCALL(XInitDevices, 2) {
     W32(kGamepadType + XDK_XPP_Changed, 0);
     W32(kGamepadType + XDK_XPP_Previous, 0);
     g_devices_inited = std::chrono::steady_clock::now();
-    if constexpr (HAS_XPP_MemoryUnitType != 0) {  // titles without memory unit support have no record
+    if (HAS(XPP_MemoryUnitType)) {  // titles without memory unit support have no record
         W32(kMemoryUnitType + XDK_XPP_Current, 0);
         W32(kMemoryUnitType + XDK_XPP_Changed, 0);
         W32(kMemoryUnitType + XDK_XPP_Previous, 0);

@@ -12,6 +12,8 @@
 #include <atomic>
 #include <cstdio>
 #include <chrono>
+#include <cwchar>
+#include <iterator>
 #include <map>
 #include <thread>
 #include <unordered_map>
@@ -469,17 +471,20 @@ void SetFrameBuffers(const char* caller, uint32_t pp) {
         g_depth = zf ? NewSurface(w, h, zf, zf == 0x30 || zf == 0x31 ? 2 : 4) : 0;  // 0x30 LIN_D16, 0x31 LIN_F16
     }
     if (!g_backend) {
-        g_backend = gpu::CreateBackend();
+        app::Renderer renderer = gpu::Renderer(app::Get().renderer);
+        // the threaded backend keeps the size for a renderer swapped in later
+        g_backend = gpu::CreateThreadedBackend(gpu::CreateRenderer(renderer), renderer);
         if (!g_backend->Init(w, h)) {
             LOGE("d3d: renderer init failed");
+            wchar_t text[160];
+            swprintf(text, std::size(text),
+                     L"%hs could not be started. Make sure your graphics card supports it and its driver is up to "
+                     L"date.",
+                     app::RendererName(renderer));
             // no owner window: this runs on the title's thread and the window may already be fullscreen over the box
-            MessageBoxW(nullptr,
-                        L"Direct3D 12 could not be started. Make sure your graphics card supports it and its driver "
-                        L"is up to date.",
-                        app::kGame.short_title, MB_ICONERROR | MB_TOPMOST);
+            MessageBoxW(nullptr, text, app::kGame.short_title, MB_ICONERROR | MB_TOPMOST);
             kernel::Shutdown(1);
         }
-        g_backend = gpu::CreateThreadedBackend(std::move(g_backend));
     }
     g_state.viewport = {0, 0, w, h, 0.0f, 1.0f};
     SetDev(kDevRenderTarget, g_buffers[1]);
@@ -1144,7 +1149,12 @@ HLE_STDCALL(D3DDevice_CreateVertexShader, 4) {
         for (uint32_t i = 0; i < n * 4; i++) vs->program.push_back(R32(func + 4 + i * 4));
     }
     gpu::ParseDeclaration(*vs);
+    // guest object fields titles read: DOOM 3 sizes its program slots from the instruction count
+    constexpr uint32_t kObjectRefs = 0x0;
+    constexpr uint32_t kObjectInstructions = 0x8;
     uint32_t rec = mem::AllocSystem(16, 16);
+    W32(rec + kObjectRefs, 1);
+    W32(rec + kObjectInstructions, uint32_t(vs->program.size() / 4));
     vs->handle = rec | 1;
     g_vs[vs->handle] = vs;
     W32(out, vs->handle);
@@ -1179,6 +1189,7 @@ HLE_STDCALL(D3DDevice_GetVertexShaderFunction, 3) {
 
 HLE_STDCALL(D3DDevice_SetVertexShader, 1) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
+    Walk(Dev(kDevPush));  // older pushed program starts first
     uint32_t h = a[0];
     g_state.vs_handle = h;
     g_state.vs = nullptr;
@@ -1349,6 +1360,7 @@ HLE_STDCALL(D3DDevice_LoadVertexShaderProgram, 2) {
 // (handle, slot): the program at the slot runs with the handle's inputs; handle 0 only moves the start
 HLE_STDCALL(D3DDevice_SelectVertexShader, 2) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
+    Walk(Dev(kDevPush));  // older pushed program starts first
     uint32_t handle = a[0];
     bool program_bound = (g_state.vs_handle & 1) && g_state.vs;
     if (!handle && !program_bound) {
@@ -1678,8 +1690,18 @@ bool ApplyConstant(uint32_t m, uint32_t v) {
     return true;
 }
 
+// a title's own program start, as SelectVertexShader(0, slot) (DOOM 3)
+constexpr uint32_t kProgramStart = 0x1EA0;
+
+// false for any other method
+bool ApplyProgramStart(uint32_t m, uint32_t v) {
+    if (m != kProgramStart) return false;
+    if ((g_state.vs_handle & 1) && g_state.vs) g_state.vs = SelectedShader(0, v);
+    return true;
+}
+
 // reads the commands pushed since the last call: vertex data between a begin and an end is drawn, visibility tests
-// are run, constants are stored, the rest is skipped
+// are run, constants and program starts are stored, the rest is skipped
 void Walk(uint32_t end) {
     if (!g_walk || end < g_walk || end > g_scratch_push + g_scratch_size) return;
     uint32_t callback = 0;
@@ -1705,7 +1727,7 @@ void Walk(uint32_t end) {
                 continue;
             }
             ApplyVisibilityMethod(m, v);
-            if (!ApplyConstant(m, v)) ApplyImmediate(m, v);
+            if (!ApplyConstant(m, v) && !ApplyProgramStart(m, v)) ApplyImmediate(m, v);
         }
     }
     g_walk = end;
