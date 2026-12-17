@@ -39,6 +39,7 @@ struct Window {
     uint64_t work_ns = 0, work_max = 0;  // from leaving Pace to entering it again: the title's own frame
     uint64_t cycles = 0;              // of those, on a CPU (the title thread's cycle count, TSC ticks)
     uint64_t wait_ns = 0;             // of those, waiting on the render thread (the six kinds)
+    uint64_t gpu_ns = 0;              // of those, waiting on the GPU to finish the frame before (in the present)
     uint64_t pace_ns = 0;             // in Pace
     uint32_t sleeps = 0;
     uint64_t sleep_ns = 0, sleep_min = ~0ull, sleep_max = 0;  // each Sleep(1)
@@ -62,7 +63,7 @@ Window& At(Clock::time_point t) {
 
 // the title thread's own
 Clock::time_point t_leave{}, t_enter{};
-uint64_t t_cycles = 0, t_waits = 0;
+uint64_t t_cycles = 0, t_waits = 0, t_gpu = 0;
 bool t_have = false;
 
 // efficiency class by logical processor (group * 64 + number); empty when the CPU is not hybrid
@@ -113,7 +114,21 @@ uint64_t Cycles() {
     return c;
 }
 
-// The machine, sampled by the watch thread. Every part is optional: what does not load is left out.
+// The machine, sampled by the watch thread four times a second and kept by the second each sample falls in, so a
+// line says how the machine was during the second it reports. Every part is optional: what does not load is left out.
+struct Machine {
+    int64_t second = -1;
+    uint32_t cpu_n = 0;
+    double cpu_pct = 0, cpu_ghz = 0;  // a sum of samples, the nominal frequency
+    uint32_t gpu_n = 0;
+    unsigned clk_lo = ~0u, clk_hi = 0, mem_lo = ~0u, mem_hi = 0, temp_hi = 0;
+    int p_lo = 99, p_hi = -1;         // P-states, P0 the fastest
+    unsigned long long why = 0;       // every reason the clocks were held, over the second
+};
+
+std::string Range(unsigned lo, unsigned hi) {
+    return lo == hi ? std::to_string(lo) : std::to_string(lo) + ".." + std::to_string(hi);
+}
 
 // CPU speed, as Task Manager shows it: % Processor Performance of the nominal frequency
 struct CpuSpeed {
@@ -139,62 +154,100 @@ struct CpuSpeed {
         collect(query);
     }
 
-    // "CPU 86% of 2.30 GHz", empty when unknown
-    std::string Read() {
-        if (!query || collect(query) != ERROR_SUCCESS) return {};
+    // the speed since the sample before
+    void Sample(Machine& m) {
+        if (!query || collect(query) != ERROR_SUCCESS) return;
         PDH_FMT_COUNTERVALUE p{}, f{};
         if (!perf || !nominal || value(perf, PDH_FMT_DOUBLE, nullptr, &p) != ERROR_SUCCESS ||
             value(nominal, PDH_FMT_DOUBLE, nullptr, &f) != ERROR_SUCCESS)
-            return {};
+            return;
+        m.cpu_n++;
+        m.cpu_pct += p.doubleValue;
+        m.cpu_ghz = f.doubleValue / 1000.0;
+    }
+
+    // "CPU at 86% of its 2.30 GHz", empty when unknown
+    static std::string Text(const Machine& m) {
+        if (!m.cpu_n) return {};
         char b[64];
-        snprintf(b, sizeof(b), "CPU at %.0f%% of its %.2f GHz", p.doubleValue, f.doubleValue / 1000.0);
+        snprintf(b, sizeof(b), "CPU at %.0f%% of its %.2f GHz", m.cpu_pct / m.cpu_n, m.cpu_ghz);
         return b;
     }
 };
 
-// NVIDIA's management library, as nvidia-smi reads it: graphics clock, temperature, why the clock is held down
+// NVIDIA's management library, as nvidia-smi reads it: graphics and memory clocks, P-state, temperature, why the
+// clocks are held down. A hot laptop GPU drops to P5, its memory near a tenth of its speed (2026-12-17).
 struct NvGpu {
     using Init = int (*)();
     using Handle = int (*)(unsigned, void**);
     using ClockFn = int (*)(void*, int, unsigned*);
     using Temp = int (*)(void*, int, unsigned*);
     using Reasons = int (*)(void*, unsigned long long*);
+    using PState = int (*)(void*, int*);
+    static constexpr int kGraphicsClock = 0, kMemoryClock = 2, kGpuTemperature = 0, kPStateUnknown = 32;
     ClockFn clock = nullptr;
     Temp temp = nullptr;
     Reasons reasons = nullptr;
+    PState pstate = nullptr;
     void* dev = nullptr;
+    unsigned mem_max = 0;
 
     void Open() {
         HMODULE dll = LoadLibraryW(L"nvml.dll");
         if (!dll) return;
         auto init = reinterpret_cast<Init>(GetProcAddress(dll, "nvmlInit_v2"));
         auto handle = reinterpret_cast<Handle>(GetProcAddress(dll, "nvmlDeviceGetHandleByIndex_v2"));
+        auto max_clock = reinterpret_cast<ClockFn>(GetProcAddress(dll, "nvmlDeviceGetMaxClockInfo"));
         clock = reinterpret_cast<ClockFn>(GetProcAddress(dll, "nvmlDeviceGetClockInfo"));
         temp = reinterpret_cast<Temp>(GetProcAddress(dll, "nvmlDeviceGetTemperature"));
+        pstate = reinterpret_cast<PState>(GetProcAddress(dll, "nvmlDeviceGetPerformanceState"));
         reasons = reinterpret_cast<Reasons>(GetProcAddress(dll, "nvmlDeviceGetCurrentClocksEventReasons"));
         if (!reasons) reasons = reinterpret_cast<Reasons>(GetProcAddress(dll, "nvmlDeviceGetCurrentClocksThrottleReasons"));
-        if (!init || !handle || !clock || !temp || init() != 0 || handle(0, &dev) != 0) dev = nullptr;
+        if (!init || !handle || !clock || !temp || init() != 0 || handle(0, &dev) != 0) {
+            dev = nullptr;
+            return;
+        }
+        if (max_clock && max_clock(dev, kMemoryClock, &mem_max) != 0) mem_max = 0;
     }
 
-    // "GPU 1530 MHz, 87 C, held by software thermal slowdown", empty without NVML
-    std::string Read() {
-        if (!dev) return {};
-        constexpr int kGraphicsClock = 0;
-        constexpr int kGpuTemperature = 0;
-        unsigned mhz = 0, c = 0;
+    void Sample(Machine& m) {
+        if (!dev) return;
+        unsigned mhz = 0, mem = 0, c = 0;
+        int p = kPStateUnknown;
         unsigned long long why = 0;
-        clock(dev, kGraphicsClock, &mhz);
-        temp(dev, kGpuTemperature, &c);
+        if (clock(dev, kGraphicsClock, &mhz) != 0 || clock(dev, kMemoryClock, &mem) != 0 ||
+            temp(dev, kGpuTemperature, &c) != 0)
+            return;
+        if (pstate && pstate(dev, &p) != 0) p = kPStateUnknown;
         if (reasons) reasons(dev, &why);
+        m.gpu_n++;
+        m.clk_lo = std::min(m.clk_lo, mhz);
+        m.clk_hi = std::max(m.clk_hi, mhz);
+        m.mem_lo = std::min(m.mem_lo, mem);
+        m.mem_hi = std::max(m.mem_hi, mem);
+        m.temp_hi = std::max(m.temp_hi, c);
+        if (p >= 0 && p < kPStateUnknown) {
+            m.p_lo = std::min(m.p_lo, p);
+            m.p_hi = std::max(m.p_hi, p);
+        }
+        m.why |= why;
+    }
+
+    // "GPU 1267 MHz, memory 810..6001 of 7001 MHz, P3..P5, 88 C, held by software thermal slowdown", empty without
+    // NVML. Ranges are the lowest and highest of the second's samples, the temperature its highest.
+    std::string Text(const Machine& m) const {
+        if (!m.gpu_n) return {};
         static const std::pair<unsigned long long, const char*> kWhy[] = {
             {0x4, "power cap"}, {0x8, "hardware slowdown"}, {0x20, "software thermal slowdown"},
             {0x40, "hardware thermal slowdown"}, {0x80, "power brake"}};
         std::string held;
         for (auto& [bit, name] : kWhy)
-            if (why & bit) held += std::string(held.empty() ? ", held by " : " + ") + name;
-        char b[64];
-        snprintf(b, sizeof(b), "GPU %u MHz, %u C", mhz, c);
-        return b + held;
+            if (m.why & bit) held += std::string(held.empty() ? ", held by " : " + ") + name;
+        std::string s = "GPU " + Range(m.clk_lo, m.clk_hi) + " MHz, memory " + Range(m.mem_lo, m.mem_hi);
+        if (mem_max) s += " of " + std::to_string(mem_max);
+        s += " MHz";
+        if (m.p_hi >= 0) s += ", P" + std::to_string(m.p_lo) + (m.p_lo == m.p_hi ? "" : "..P" + std::to_string(m.p_hi));
+        return s + ", " + std::to_string(m.temp_hi) + " C" + held;
     }
 };
 
@@ -214,7 +267,7 @@ bool Foreground() {
     return pid == GetCurrentProcessId();
 }
 
-void Report(const char* what, const Window& w, double tsc_ms, CpuSpeed& cpu, NvGpu& gpu) {
+void Report(const char* what, const Window& w, double tsc_ms, const Machine& m, const NvGpu& gpu) {
     uint32_t n = std::max(w.frames, 1u);
     double ms = 1e-6;
     char sleep[96] = "no Sleep(1)";
@@ -223,13 +276,14 @@ void Report(const char* what, const Window& w, double tsc_ms, CpuSpeed& cpu, NvG
                  w.sleeps);
     char cores[48] = "";
     if (!g_class.empty()) snprintf(cores, sizeof(cores), "; E-cores %u of %u frames", w.efficient, w.frames);
-    std::string c = cpu.Read(), g = gpu.Read();
+    std::string c = CpuSpeed::Text(m), g = gpu.Text(m);
     LOGR("pacing: %s, %u title frames (%u expected); a frame: own work %.1f ms (at most %.1f; on a CPU about %.1f, "
-         "waiting on the render thread %.1f), pacing %.1f ms, late %.1f ms at most; %s%s; %s%s%s; timer %.2f ms; "
-         "the game %s the foreground window",
+         "waiting on the render thread %.1f, waiting on the GPU %.1f), pacing %.1f ms, late %.1f ms at most; %s%s; "
+         "%s%s%s; timer %.2f ms; the game %s the foreground window",
          what, w.frames, w.rate, w.work_ns * ms / n, w.work_max * ms, tsc_ms > 0 ? w.cycles / tsc_ms / n : 0.0,
-         w.wait_ns * ms / n, w.pace_ns * ms / n, w.late_max * ms, sleep, cores, c.empty() ? "CPU speed unknown" : c.c_str(),
-         g.empty() ? "" : "; ", g.c_str(), TimerMs(), Foreground() ? "is" : "is not");
+         w.wait_ns * ms / n, w.gpu_ns * ms / n, w.pace_ns * ms / n, w.late_max * ms, sleep, cores,
+         c.empty() ? "CPU speed unknown" : c.c_str(), g.empty() ? "" : "; ", g.c_str(), TimerMs(),
+         Foreground() ? "is" : "is not");
 }
 
 void Watch() {
@@ -237,6 +291,8 @@ void Watch() {
     cpu.Open();
     NvGpu gpu;
     gpu.Open();
+    Machine machine[kWindows];
+    constexpr auto kSampleEvery = std::chrono::milliseconds(250);
     // TSC ticks a millisecond, for the cycle count
     uint64_t tsc0 = __rdtsc();
     auto t0 = Clock::now();
@@ -244,7 +300,15 @@ void Watch() {
     int64_t second = Second(t0);
     for (;;) {
         second++;
-        std::this_thread::sleep_until(g_t0 + std::chrono::seconds(second + kReportDelay));
+        auto due = g_t0 + std::chrono::seconds(second + kReportDelay);
+        for (auto now = Clock::now(); now < due; now = Clock::now()) {
+            std::this_thread::sleep_until(std::min(due, now + kSampleEvery));
+            int64_t s = Second(Clock::now());
+            Machine& m = machine[size_t(s) % kWindows];
+            if (m.second != s) m = Machine{s};
+            cpu.Sample(m);
+            gpu.Sample(m);
+        }
         Window w;
         {
             std::lock_guard lock(g_lock);
@@ -252,20 +316,22 @@ void Watch() {
             w = at;
             at = Window{};
         }
+        const Machine& in = machine[size_t(second - 1) % kWindows];
+        const Machine& m = in.second == second - 1 ? in : Machine{};
         double tsc_ms = double(__rdtsc() - tsc0) / std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         seconds++;
         if (!w.rate) continue;  // unpaced: nothing to judge
         bool slow = w.frames < uint32_t(w.rate * kSlowShare);
         if (slow) {
             slow_run++;
-            Report("a slow second", w, tsc_ms, cpu, gpu);
+            Report("a slow second", w, tsc_ms, m, gpu);
         } else if (slow_run) {
             char what[48];
             snprintf(what, sizeof(what), "back to rate after %d slow s", slow_run);
-            Report(what, w, tsc_ms, cpu, gpu);
+            Report(what, w, tsc_ms, m, gpu);
             slow_run = 0;
         } else if (seconds == kBaselineAfter) {
-            Report("a normal second, to compare", w, tsc_ms, cpu, gpu);
+            Report("a normal second, to compare", w, tsc_ms, m, gpu);
         }
     }
 }
@@ -278,7 +344,7 @@ void Enter(uint32_t rate) {
         std::thread(Watch).detach();
     });
     auto now = Clock::now();
-    uint64_t cycles = Cycles(), waits = Waits();
+    uint64_t cycles = Cycles(), waits = Waits(), gpu = gpu::g_gpu_wait_total_ns.load(std::memory_order_relaxed);
     bool efficient = OnEfficiencyCore();
     if (t_have) {
         uint64_t work = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(now - t_leave).count());
@@ -291,6 +357,7 @@ void Enter(uint32_t rate) {
         w.work_max = std::max(w.work_max, work);
         w.cycles += cycles - t_cycles;
         w.wait_ns += waits - t_waits;
+        w.gpu_ns += gpu - t_gpu;
     }
     t_enter = now;
 }
@@ -316,6 +383,7 @@ void Leave(std::chrono::nanoseconds late) {
     t_leave = now;
     t_cycles = Cycles();
     t_waits = Waits();
+    t_gpu = gpu::g_gpu_wait_total_ns.load(std::memory_order_relaxed);
     t_have = true;
 }
 
