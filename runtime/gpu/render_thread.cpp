@@ -579,6 +579,8 @@ private:
         // a program's constants its oPos comes from, the lanes of each read (x 8 .. w 1); null when not known
         const std::array<uint8_t, 192>* pos = nullptr;
         int32_t match = -1;  // the frame before's draw this one continues
+        bool carried = false;  // paired by the camera's move (Pair): one of the pieces of ground that stay put
+        int8_t cut = -1;       // for those: 1 drawn as the frame has it, 0 blended, the same for all (Match)
         std::array<std::array<float, 4>, 192> vsc{};
         std::array<std::array<float, 16>, 3> xf{};  // view, projection, world
     };
@@ -592,6 +594,7 @@ private:
         Surface front;
         Clock::time_point at{};  // when the title presented it; zero for none
         bool open = false;
+        bool cut = false;  // the camera cut or turned too far to blend: drawn as it is until the next (Match)
     };
     static constexpr uint32_t kXf[3] = {2, 3, 256};  // D3DTS_VIEW, D3DTS_PROJECTION, D3DTS_WORLD
 
@@ -717,10 +720,14 @@ private:
     // a trail) continue themselves when one comes or goes, not their neighbours in the frame's order. A pair whose
     // transforms jump, which would not be blended, is not made.
     void Match() {
+        FitFrame();
+        arrivals_.clear();
         std::vector<char> taken(shown_.draws.size());
         Round(&DrawRec::ident, taken);
         Round(&DrawRec::key, taken);
         Round(&DrawRec::loose, taken);
+        Arrivals();
+        CutTogether();
     }
 
     // the draws not paired yet, grouped by one of their keys, paired within each group
@@ -815,27 +822,324 @@ private:
                         shift_[k * 4 + size_t(i)] = median(lane_to_) - median(lane_from_);
                 }
         }
+        // the camera's move, when the group's position is one matrix each (below): the draws it carries exactly pair
+        // first
+        const size_t mrow = MatrixRow(first);
+        bool fit = false;
+        if (mrow != kNoRow) {
+            LoadMatrices(from, to, mrow);
+            // the group's own move or one another group showed, whichever carries the most of it exactly, then
+            // changes the distances from the eye the least
+            size_t best = 0;
+            double best_drift = 0;
+            if (FitCamera()) best = Carried(move_, move_right_, &best_drift);
+            Mat4 own = move_;
+            bool own_right = move_right_;
+            for (const auto& [move, right] : moves_) {
+                double drift = 0;
+                size_t n = Carried(move, right, &drift);
+                if (n > best || (n && n == best && drift < best_drift)) {
+                    best = n;
+                    best_drift = drift;
+                    own = move;
+                    own_right = right;
+                }
+            }
+            fit = best > 0;
+            move_ = own;
+            move_right_ = own_right;
+        }
         pairs_.clear();
-        for (int32_t t : to)
-            for (int32_t f : from) {
-                double d = 0;
+        for (size_t j = 0; j < to.size(); j++)
+            for (size_t i = 0; i < from.size(); i++) {
+                int32_t t = to[j], f = from[i];
+                double d = 0, other = 0;
                 for (size_t k = 0; k < rows_.size(); k++) {
                     const float *x = Row(rec_.draws[size_t(t)], rows_[k]), *y = Row(shown_.draws[size_t(f)], rows_[k]);
-                    for (int i = 0; i < 4; i++) {
-                        if (!use(k, i, x[i]) || !use(k, i, y[i])) continue;
-                        double v = double(x[i]) - double(y[i]) - shift_[k * 4 + size_t(i)];
+                    bool in_matrix = fit && rows_[k] >= mrow && rows_[k] < mrow + 4;
+                    for (int l = 0; l < 4; l++) {
+                        if (!use(k, l, x[l]) || !use(k, l, y[l])) continue;
+                        double v = double(x[l]) - double(y[l]) - shift_[k * 4 + size_t(l)];
                         d += v * v;
+                        if (!in_matrix) other += v * v;
                     }
                 }
-                pairs_.push_back({d, {t, f}});
+                if (fit) {
+                    double e = Dist2(Moved(mat_from_[i]), mat_to_[j]);
+                    // carried exactly: first, the rows outside the matrix (a tile's offset) telling apart draws
+                    // with the same matrix
+                    if (e <= kFit * kFit * Norm2(mat_to_[j])) {
+                        pairs_.push_back({0, e + other, t, f});
+                        continue;
+                    }
+                }
+                pairs_.push_back({1, d, t, f});
             }
-        std::stable_sort(pairs_.begin(), pairs_.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
-        for (const auto& [d, tf] : pairs_) {
-            DrawRec& next = rec_.draws[size_t(tf.first)];
-            if (next.match >= 0 || taken[size_t(tf.second)]) continue;
-            if (!Continues(shown_.draws[size_t(tf.second)], next)) continue;
-            next.match = tf.second;
-            taken[size_t(tf.second)] = 1;
+        std::stable_sort(pairs_.begin(), pairs_.end(),
+                         [](const Cand& x, const Cand& y) { return x.tier != y.tier ? x.tier < y.tier : x.d < y.d; });
+        for (const Cand& c : pairs_) {
+            DrawRec& next = rec_.draws[size_t(c.t)];
+            if (next.match >= 0 || taken[size_t(c.f)]) continue;
+            if (!Continues(shown_.draws[size_t(c.f)], next)) continue;
+            next.match = c.f;
+            next.carried = c.tier == 0;
+            taken[size_t(c.f)] = 1;
+        }
+        // to's draws the camera's move carried none of from's onto: pieces come into view (Arrivals)
+        if (fit)
+            for (int32_t t : to)
+                if (rec_.draws[size_t(t)].match < 0) arrivals_.push_back({t, mrow, move_, move_right_});
+    }
+
+    // Pieces of ground come into view at the new frame: the frame before did not draw them, and they were drawn where
+    // the new frame has them at every in-between frame, ahead of the ground about them by the camera's move. A piece
+    // that stays put was where the camera's move takes back to: it continues a copy of itself put there, added to the
+    // frame before's draws. Those that left the view are not in the new frame's draws and cannot be drawn.
+    void Arrivals() {
+        for (const Arrival& a : arrivals_) {
+            DrawRec& d = rec_.draws[size_t(a.t)];
+            if (d.match >= 0) continue;  // paired in a later round
+            Mat4 back;
+            if (!Invert(a.move, back)) continue;
+            Mat4 m = Load(d, a.row);
+            Mat4 was = a.right ? Mul(m, back) : Mul(back, m);
+            DrawRec copy = d;
+            copy.match = -1;
+            copy.carried = false;
+            for (size_t i = 0; i < 16; i++) copy.vsc[a.row + i / 4][i % 4] = float(was[i]);
+            d.match = int32_t(shown_.draws.size());
+            d.carried = true;
+            shown_.draws.push_back(copy);
+        }
+    }
+
+    // A draw's position rows jumped from the frame before (Blend's test for a cut): older is the draw from continued
+    static bool Cuts(const DrawRec& d, const DrawRec& from, const DrawRec* older) {
+        for (size_t i = 0; i < 192; i++)
+            if (uint8_t lanes = (*d.pos)[i];
+                lanes && Jumped(older ? older->vsc[i].data() : nullptr, from.vsc[i].data(), d.vsc[i].data(), lanes))
+                return true;
+        return false;
+    }
+
+    // The pieces of ground the camera's move paired are cut or blended all together, as most of them would be. Each
+    // decided alone, a fast turn of the camera (the camera look, tens of degrees a frame) jumped some pieces' places
+    // on screen by more than half and not their neighbours': those were drawn at the new frame and the others blended
+    // back, and the sky showed between them. When most cut, the camera cut or turned too far to blend, and so does
+    // the whole frame: the far mountains, drawn by the fixed function, and the pieces paired otherwise decide alone
+    // too, and a mountainside blended back beside ground drawn at the new frame.
+    void CutTogether() {
+        size_t carried = 0, cuts = 0;
+        for (const DrawRec& d : rec_.draws) {
+            if (!d.carried || !d.pos) continue;
+            const DrawRec& from = shown_.draws[size_t(d.match)];
+            const DrawRec* older =
+                from.match >= 0 && size_t(from.match) < before_.size() ? &before_[size_t(from.match)] : nullptr;
+            carried++;
+            cuts += Cuts(d, from, older);
+        }
+        if (!carried) return;
+        int8_t cut = cuts * 2 > carried ? 1 : 0;
+        for (DrawRec& d : rec_.draws)
+            if (d.carried && d.pos) d.cut = cut;
+        rec_.cut = cut == 1;
+    }
+
+    // A program whose position is one matrix of four whole constant rows: the object's place and the camera's,
+    // multiplied together by the title, one per draw. Ground that stays put is drawn again with the same object places
+    // and the camera's move: each draw's new matrix is its old one times one matrix for the whole group. Taking out the
+    // median's move only allows for the camera sliding. When it turns, each piece's place on screen moves by its own
+    // distance and direction, by more than the spacing of the pieces (the ground's pieces sit thousands apart): on a
+    // fast camera turn the pieces paired with their neighbours and were drawn from a neighbour's place, and a piece
+    // the title had turned 90 degrees, paired with one it had not, jumped and was drawn alone at the new frame. A dark
+    // band of sky showed along the piece's edges in the in-between frames.
+    static constexpr size_t kNoRow = ~size_t(0);
+    static constexpr double kFit = 1e-3;  // carried exactly: within 0.1% of the matrix; the next piece is 10% off
+    static constexpr size_t kFitSeeds = 4;   // to's draws tried as the one that tells the camera's move
+    static constexpr size_t kFitCheck = 8;   // to's draws it is checked against
+    static constexpr size_t kFitMost = 256;  // the most pairs of a group the camera's move is looked for in
+    static constexpr size_t kFrameMoves = 16;  // the most groups' moves kept for the frame
+    using Mat4 = std::array<double, 16>;
+    struct Cand {
+        int tier;  // 0: carried exactly by the camera's move, paired before the others
+        double d;
+        int32_t t, f;
+    };
+
+    // the first of the only run of exactly four whole rows the position reads, or kNoRow
+    static size_t MatrixRow(const DrawRec& d) {
+        if (!d.prog || !d.pos) return kNoRow;
+        size_t found = kNoRow;
+        for (size_t r = 0; r < 192;) {
+            if ((*d.pos)[r] != 0xF) {
+                r++;
+                continue;
+            }
+            size_t end = r;
+            while (end < 192 && (*d.pos)[end] == 0xF) end++;
+            if (end - r == 4) {
+                if (found != kNoRow) return kNoRow;  // two matrices: no one camera move to find
+                found = r;
+            }
+            r = end;
+        }
+        return found;
+    }
+    static Mat4 Load(const DrawRec& d, size_t r) {
+        Mat4 m;
+        for (size_t i = 0; i < 16; i++) m[i] = d.vsc[r + i / 4][i % 4];
+        return m;
+    }
+    static Mat4 Mul(const Mat4& a, const Mat4& b) {
+        Mat4 m{};
+        for (int i = 0; i < 4; i++)
+            for (int k = 0; k < 4; k++)
+                for (int j = 0; j < 4; j++) m[i * 4 + j] += a[i * 4 + k] * b[k * 4 + j];
+        return m;
+    }
+    static bool Invert(Mat4 a, Mat4& inv) {
+        inv = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+        for (int c = 0; c < 4; c++) {
+            int p = c;
+            for (int r = c + 1; r < 4; r++)
+                if (std::fabs(a[r * 4 + c]) > std::fabs(a[p * 4 + c])) p = r;
+            if (!std::isfinite(a[p * 4 + c]) || std::fabs(a[p * 4 + c]) < 1e-12) return false;
+            for (int j = 0; j < 4; j++) {
+                std::swap(a[c * 4 + j], a[p * 4 + j]);
+                std::swap(inv[c * 4 + j], inv[p * 4 + j]);
+            }
+            double s = 1.0 / a[c * 4 + c];
+            for (int j = 0; j < 4; j++) {
+                a[c * 4 + j] *= s;
+                inv[c * 4 + j] *= s;
+            }
+            for (int r = 0; r < 4; r++) {
+                if (r == c) continue;
+                double f = a[r * 4 + c];
+                for (int j = 0; j < 4; j++) {
+                    a[r * 4 + j] -= f * a[c * 4 + j];
+                    inv[r * 4 + j] -= f * inv[c * 4 + j];
+                }
+            }
+        }
+        return true;
+    }
+    static double Dist2(const Mat4& a, const Mat4& b) {
+        double d = 0;
+        for (size_t i = 0; i < 16; i++) d += (a[i] - b[i]) * (a[i] - b[i]);
+        return d;
+    }
+    static double Norm2(const Mat4& a) {
+        double d = 0;
+        for (double v : a) d += v * v;
+        return d;
+    }
+    // How far a matrix's object is from the eye: its place on screen (the last row: x, y and w, the depth) over the
+    // length of the same lane in the rows of its axes (the projection's scale). A turn of the camera keeps it.
+    static double EyeDistance(const Mat4& m) {
+        double s = 0;
+        for (int l : {0, 1, 3}) {
+            double n = std::sqrt(m[l] * m[l] + m[4 + l] * m[4 + l] + m[8 + l] * m[8 + l]);
+            if (!(n > 0)) return 0;
+            s += (m[12 + l] / n) * (m[12 + l] / n);
+        }
+        return std::sqrt(s);
+    }
+    // a matrix of the frame before, moved by the camera's move found: the move after it (the object's place first, as
+    // these matrices are kept, rows the input's axes) or before it
+    Mat4 Moved(const Mat4& m) const { return move_right_ ? Mul(m, move_) : Mul(move_, m); }
+
+    // the matrices of a group's draws, and how far each of from's objects is from the eye
+    void LoadMatrices(const std::vector<int32_t>& from, const std::vector<int32_t>& to, size_t mrow) {
+        mat_from_.resize(from.size());
+        inv_ok_.resize(from.size());
+        inv_from_.resize(from.size());
+        eye_from_.resize(from.size());
+        mat_to_.resize(to.size());
+        for (size_t i = 0; i < from.size(); i++) {
+            mat_from_[i] = Load(shown_.draws[size_t(from[i])], mrow);
+            inv_ok_[i] = Invert(mat_from_[i], inv_from_[i]);
+            eye_from_[i] = EyeDistance(mat_from_[i]);
+        }
+        for (size_t j = 0; j < to.size(); j++) mat_to_[j] = Load(rec_.draws[size_t(to[j])], mrow);
+    }
+    bool Carries(const Mat4& move, bool right, const Mat4& f, const Mat4& t) const {
+        return Dist2(right ? Mul(f, move) : Mul(move, f), t) <= kFit * kFit * Norm2(t);
+    }
+    // to's draws a move carries exactly onto one of from's (the matrices loaded), and the change in their distance
+    // from the eye
+    size_t Carried(const Mat4& move, bool right, double* drift = nullptr) const {
+        size_t n = 0;
+        for (const Mat4& t : mat_to_)
+            for (size_t f = 0; f < mat_from_.size(); f++)
+                if (Carries(move, right, mat_from_[f], t)) {
+                    n++;
+                    if (drift) *drift += std::fabs(EyeDistance(t) - eye_from_[f]);
+                    break;
+                }
+        return n;
+    }
+
+    // The camera's move in a group (the matrices loaded): from a few of to's draws against each of from's, the move
+    // that carries the most of to's checked draws exactly onto one of from's. Found when it carries two or more, and
+    // half of those checked. Pieces of ground alike and evenly spaced are carried as well by the move one piece over,
+    // as far as their matrices tell: the move that keeps each piece's distance from the eye (which the camera's turn
+    // does not change, and its travel changes a little) is the camera's. A piece moved by the spacing changes it by
+    // thousands.
+    bool FitCamera() {
+        const size_t nf = mat_from_.size(), nt = mat_to_.size();
+        if (nf < 2 || nt < 2 || nf * nt > kFitMost) return false;
+        const size_t seeds = std::min(nt, kFitSeeds), checks = std::min(nt, kFitCheck);
+        size_t best = 0;
+        double best_drift = 0;  // the change in distance from the eye over the draws carried
+        for (size_t s = 0; s < seeds; s++) {
+            const Mat4& seed = mat_to_[s * nt / seeds];
+            for (size_t i = 0; i < nf; i++) {
+                if (!inv_ok_[i]) continue;
+                for (bool right : {true, false}) {
+                    Mat4 move = right ? Mul(inv_from_[i], seed) : Mul(seed, inv_from_[i]);
+                    size_t carried = 0;
+                    double drift = 0;
+                    for (size_t c = 0; c < checks; c++) {
+                        const Mat4& m = mat_to_[c * nt / checks];
+                        for (size_t f = 0; f < nf; f++)
+                            if (Carries(move, right, mat_from_[f], m)) {
+                                carried++;
+                                drift += std::fabs(EyeDistance(m) - eye_from_[f]);
+                                break;
+                            }
+                    }
+                    if (carried > best || (carried && carried == best && drift < best_drift)) {
+                        best = carried;
+                        best_drift = drift;
+                        move_ = move;
+                        move_right_ = right;
+                    }
+                }
+            }
+        }
+        return best >= 2 && best * 2 >= checks;
+    }
+
+    // The camera's moves in the frame, for the groups that cannot show it: the ground's pieces come in groups of a
+    // few, and one piece gone and another come leave a small group one exact pair, which tells nothing alone. Groups
+    // drawn through the same camera have the same move, those with another depth range or projection (two layers of
+    // ground in this title) their own: each group's that it shows (all the frame's draws grouped by their loose key)
+    // is kept, and Pair weighs them.
+    void FitFrame() {
+        for (auto& [k, g] : groups_) {
+            g.first.clear();
+            g.second.clear();
+        }
+        for (size_t i = 0; i < shown_.draws.size(); i++) groups_[shown_.draws[i].loose].first.push_back(int32_t(i));
+        for (size_t i = 0; i < rec_.draws.size(); i++) groups_[rec_.draws[i].loose].second.push_back(int32_t(i));
+        moves_.clear();
+        for (auto& [k, g] : groups_) {
+            if (g.first.empty() || g.second.empty() || moves_.size() >= kFrameMoves) continue;
+            size_t mrow = MatrixRow(shown_.draws[size_t(g.first[0])]);
+            if (mrow == kNoRow) continue;
+            LoadMatrices(g.first, g.second, mrow);
+            if (FitCamera()) moves_.push_back({move_, move_right_});
         }
     }
 
@@ -913,8 +1217,10 @@ private:
             return Jumped(older ? older->vsc[i].data() : nullptr, from.vsc[i].data(), s.vsc[i].data(), lanes);
         };
         if (d.pos) {
-            for (size_t i = 0; i < n; i++)
-                if (uint8_t lanes = (*d.pos)[i]; lanes && jumped(i, lanes)) return false;
+            if (d.cut == 1) return false;
+            if (d.cut != 0)
+                for (size_t i = 0; i < n; i++)
+                    if (uint8_t lanes = (*d.pos)[i]; lanes && jumped(i, lanes)) return false;
             bool moved = false;
             for (size_t i = 0; i < n; i++)
                 if ((*d.pos)[i] || !jumped(i, 0xF)) moved |= blend(from.vsc[i].data(), s.vsc[i].data());
@@ -998,7 +1304,7 @@ private:
                     const uint8_t* indices = c.d ? data : nullptr;
                     stats_now_.draws++;
                     if (d.match >= 0) stats_now_.paired++;
-                    if (d.match >= 0 && t < 1.0f) {
+                    if (d.match >= 0 && t < 1.0f && !shown_.cut) {
                         vsc = s.vsc;
                         for (int i = 0; i < 3; i++) xf[i] = s.transforms[kXf[i]];
                         const DrawRec& from = before_[size_t(d.match)];
@@ -1640,7 +1946,20 @@ private:
     std::vector<uint8_t> row_lanes_;
     std::unordered_map<uint64_t, std::array<uint8_t, 192>> pos_rows_;  // PositionConstants by program hash
     std::vector<double> shift_, lane_to_, lane_from_;
-    std::vector<std::pair<double, std::pair<int32_t, int32_t>>> pairs_;
+    std::vector<Cand> pairs_;
+    std::vector<Mat4> mat_from_, inv_from_, mat_to_;  // FitCamera's
+    std::vector<double> eye_from_;
+    std::vector<char> inv_ok_;
+    Mat4 move_{};
+    bool move_right_ = true;
+    std::vector<std::pair<Mat4, bool>> moves_;  // FitFrame's
+    struct Arrival {
+        int32_t t;
+        size_t row;
+        Mat4 move;
+        bool right;
+    };
+    std::vector<Arrival> arrivals_;  // Pair's, for Arrivals
     static constexpr size_t kNearest = 4096;  // the most pairs Pair weighs in a group
     std::unordered_set<uint32_t> drawn_;  // the targets the title has drawn, by physical address
     static constexpr uint32_t kPhysMask = 0x1FFFFFFF;
