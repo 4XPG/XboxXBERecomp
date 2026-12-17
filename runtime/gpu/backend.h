@@ -105,6 +105,8 @@ int PlayTrace(std::unique_ptr<Backend> inner, const wchar_t* path);
 inline std::atomic<uint64_t> g_perf_capture_ns{0}, g_perf_wait_ns{0}, g_perf_waits{0};
 inline std::atomic<uint64_t> g_perf_wait_kind_ns[6];  // read-back, resource, fence, flush, copy, next frame
 inline std::atomic<uint64_t> g_wait_total_ns[6];      // the same, never set back: GPU traces take their differences
+// the title's present waiting on the GPU to finish the frame before (WaitGpuFrame), never set back: the pacing log's
+inline std::atomic<uint64_t> g_gpu_wait_total_ns{0};
 inline std::atomic<uint64_t> g_perf_sync_late{0}, g_perf_sync_block{0};  // read-backs the title waited for, by cause
 
 // F3: save the next frame, every draw and target, under diag::CaptureDir

@@ -209,7 +209,11 @@ public:
         // the title records one frame while the one before it draws, on the GPU too: a GPU bound frame rate then paces
         // the game like a frame rate cap, and the frame times the game measures match the frames shown
         Wait(last_present_, WaitFor::Frame, nullptr);
-        if (presents_) inner_->WaitGpuFrame(presents_ - 1);
+        if (presents_) {
+            auto g = Clock::now();
+            inner_->WaitGpuFrame(presents_ - 1);
+            g_gpu_wait_total_ns += Ns(g);
+        }
         presents_++;
         last_present_ = id;
     }
