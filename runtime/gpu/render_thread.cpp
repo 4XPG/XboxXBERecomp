@@ -1351,6 +1351,7 @@ private:
         }
         if (trace::Recording()) {
             TraceFrame(now);
+            TracePace(false);
             TraceCost(now);
         }
         // F4's recording
@@ -1615,6 +1616,27 @@ private:
         if (have_gamma_) trace::Emit(trace::kGamma, gamma_, sizeof(gamma_));
         uint8_t on = interpolate_;
         trace::Emit(trace::kInterp, &on, 1);
+        TracePace(true);
+    }
+
+    // what paces the frames shown (playback's late frames and video rate go by it): with a snapshot, and when the
+    // settings or the monitor change
+    void TracePace(bool always) {
+        const app::Settings& s = app::Get();
+        trace::Pace p;
+        p.interp_cap = s.interp_fps_cap;
+        p.fps_cap = s.fps_cap;
+        p.monitor_hz = app::MonitorRefresh();
+        p.console_hz = app::ConsoleRefresh();
+        p.vsync = s.vsync;
+        p.interp = interpolate_;
+        if (!always && p.interp_cap == pace_.interp_cap && p.fps_cap == pace_.fps_cap &&
+            p.monitor_hz == pace_.monitor_hz && p.console_hz == pace_.console_hz && p.vsync == pace_.vsync &&
+            p.interp == pace_.interp)
+            return;
+        p.ns = Ns(trace_t0_);
+        pace_ = p;
+        trace::Emit(trace::kPace, &p, sizeof(p));
     }
 
     void StopTrace(const char* why) {
@@ -1932,6 +1954,7 @@ private:
     std::vector<DrawRec> older_;   // the frame before before_'s, what they moved from: how they were moving
     State replay_;
     Clock::time_point next_show_{};
+    trace::Pace pace_;  // the last recorded
     // unlimited in-between frames: how soon a show the GPU is behind for is tried again
     static constexpr std::chrono::microseconds kBehindRetry{500};
     // diagnosis (F5, F6): the in-between frames and the title frames they come between, in windows of 2 s
@@ -2099,9 +2122,35 @@ struct Recorded {
     std::unordered_map<uint64_t, float> gpu;
     std::vector<uint64_t> skips;
     std::vector<trace::Bookmark> marks;
+    // what paced the frames, by time; a trace from before kPace gets one from its header
+    std::vector<trace::Pace> paces;
+    bool paces_recorded = false;
     int64_t first_shown = -1;  // the first segment's frames shown before it
     uint64_t first_ns = 0;
 };
+
+// the frames a second a recording's frames were paced to: the title's (k 0) or those between (k 1); 0 unpaced
+double PacedHz(const trace::Pace& p, int k) {
+    double refresh = p.monitor_hz ? p.monitor_hz : 60;
+    uint32_t cap = k ? p.interp_cap : p.interp ? app::kFpsCapConsole : p.fps_cap;
+    if (!k && cap == app::kFpsCapConsole) return p.console_hz ? p.console_hz : 60;
+    if (cap == app::kFpsCapRefresh) return refresh;
+    if (!cap) return p.vsync ? refresh : 0;  // unlimited: vsync holds it to the refresh
+    return p.vsync ? std::min<double>(cap, refresh) : cap;
+}
+
+std::string PaceText(const trace::Pace& p) {
+    auto rate = [](double hz) { return hz > 0 ? std::to_string(std::lround(hz)) + " a second" : std::string("unpaced"); };
+    char b[256];
+    if (p.interp)
+        snprintf(b, sizeof(b), "title frames %s, in-between frames %s (interp_fps_cap %u), vsync %s, monitor %u Hz",
+                 rate(PacedHz(p, 0)).c_str(), rate(PacedHz(p, 1)).c_str(), p.interp_cap, p.vsync ? "on" : "off",
+                 p.monitor_hz);
+    else
+        snprintf(b, sizeof(b), "title frames %s (fps_cap %u), not interpolated, vsync %s, monitor %u Hz",
+                 rate(PacedHz(p, 0)).c_str(), p.fps_cap, p.vsync ? "on" : "off", p.monitor_hz);
+    return b;
+}
 
 const char* MarkName(uint8_t why) {
     switch (why) {
@@ -2130,10 +2179,32 @@ std::vector<PerfRow> PerfRows(const Recorded& r, const trace::Header& h) {
     rows.reserve(r.perf.size());
     uint64_t prev[2] = {~0ull, ~0ull}, title = 0;
     size_t skip = 0;
-    double title_ms = 1000.0 / std::max(h.console_hz, 1u), show_ms = 1000.0 / (h.monitor_hz ? h.monitor_hz : 60);
+    // each kind's median gap: the period of frames nothing paced
+    double median[2] = {};
+    {
+        std::vector<double> gaps[2];
+        uint64_t at[2] = {~0ull, ~0ull};
+        for (const auto& p : r.perf) {
+            int k = p.what == trace::kInBetween;
+            if (at[k] != ~0ull) gaps[k].push_back(double(p.ns - at[k]) / 1e6);
+            at[k] = p.ns;
+        }
+        for (int k = 0; k < 2; k++)
+            if (!gaps[k].empty()) {
+                auto mid = gaps[k].begin() + gaps[k].size() / 2;
+                std::nth_element(gaps[k].begin(), mid, gaps[k].end());
+                median[k] = *mid;
+            }
+    }
+    size_t pace = 0;
     for (const auto& p : r.perf) {
         PerfRow row{&p};
         int k = p.what == trace::kInBetween;
+        while (pace + 1 < r.paces.size() && r.paces[pace + 1].ns <= p.ns) pace++;
+        // unpaced, a frame is late against the median, and the frames between at least a refresh, as live marks go
+        const trace::Pace* pc = r.paces.empty() ? nullptr : &r.paces[pace];
+        double hz = pc ? PacedHz(*pc, k) : 0, period = hz > 0 ? 1000.0 / hz : median[k];
+        if (hz <= 0 && k) period = std::max(period, 1000.0 / (pc && pc->monitor_hz ? pc->monitor_hz : 60));
         if (prev[k] != ~0ull) row.gap = double(p.ns - prev[k]) / 1e6;
         if (k) {
             while (skip < r.skips.size() && r.skips[skip] <= p.ns) {
@@ -2146,7 +2217,7 @@ std::vector<PerfRow> PerfRows(const Recorded& r, const trace::Header& h) {
         row.title = title;
         if (p.index != ~0ull)
             if (auto it = r.gpu.find(p.index); it != r.gpu.end()) row.gpu = it->second;
-        row.late = row.gap > (k ? 2 * show_ms : 1.5 * title_ms);
+        row.late = period > 0 && row.gap > (k ? 2 : 1.5) * period;
         if (row.late) {
             double waits = 0;
             for (float w : p.wait_ms) waits += w;
@@ -2273,6 +2344,12 @@ int PlayTrace(std::unique_ptr<Backend> inner, const wchar_t* path) {
                         rec.skips.push_back(ns);
                     }
                     break;
+                case trace::kPace:
+                    if (body.size() >= sizeof(trace::Pace)) {
+                        rec.paces.emplace_back();
+                        std::memcpy(&rec.paces.back(), p, sizeof(trace::Pace));
+                    }
+                    break;
                 case trace::kMark:
                     if (body.size() >= sizeof(trace::Bookmark)) {
                         rec.marks.emplace_back();
@@ -2293,7 +2370,32 @@ int PlayTrace(std::unique_ptr<Backend> inner, const wchar_t* path) {
     }
     // the recording's frames stand for these only when they show the same frames
     bool comparable = ts.empty() && on == (h.interp != 0);
-    uint32_t rate = on ? (h.monitor_hz ? h.monitor_hz : 60) : h.console_hz;
+    // before kPace: the title at the console's rate, the frames between at the monitor's refresh
+    rec.paces_recorded = !rec.paces.empty();
+    if (rec.paces.empty()) {
+        trace::Pace p;
+        p.monitor_hz = h.monitor_hz;
+        p.console_hz = h.console_hz;
+        p.interp = uint8_t(h.interp != 0);
+        rec.paces.push_back(p);
+    }
+    // the video at the rate the frames were shown, as paced at the start; unpaced, as many as came a second
+    uint32_t rate;
+    {
+        int k = on ? 1 : 0;
+        double hz = PacedHz(rec.paces.front(), k);
+        if (hz <= 0) {
+            uint64_t n = 0, lo = ~0ull, hi = 0;
+            for (const auto& p : rec.perf)
+                if ((p.what == trace::kInBetween) == (k == 1)) {
+                    n++;
+                    lo = std::min(lo, p.ns);
+                    hi = std::max(hi, p.ns);
+                }
+            hz = n > 1 && hi > lo ? double(n - 1) * 1e9 / double(hi - lo) : 60;
+        }
+        rate = uint32_t(std::max(1L, std::lround(hz)));
+    }
     bool video = env(L"XBE_TRACE_VIDEO") != L"0";
     if (video) {
         std::wstring crop = env(L"XBE_TRACE_CROP");
@@ -2475,6 +2577,17 @@ int PlayTrace(std::unique_ptr<Backend> inner, const wchar_t* path) {
                  (long long)std::max<int64_t>(rec.first_shown, 0), (unsigned long long)warm);
         summary += b;
     }
+    summary += "\npaced, as recorded: " + PaceText(rec.paces.front());
+    if (!rec.paces_recorded) summary += " (an older trace, which does not say: taken as the defaults)";
+    for (size_t i = 1; i < rec.paces.size(); i++) {
+        const trace::Pace& p = rec.paces[i];
+        const trace::Pace& q = rec.paces[i - 1];
+        if (PacedHz(p, 0) == PacedHz(q, 0) && PacedHz(p, 1) == PacedHz(q, 1) && p.interp == q.interp) continue;
+        snprintf(b, sizeof(b), "\n  from %.2f s: ", double(int64_t(p.ns - rec.first_ns)) / 1e9);
+        summary += b + PaceText(p);
+    }
+    snprintf(b, sizeof(b), "\nframes.mkv at %u frames a second", rate);
+    summary += b;
     std::string detail;
     // the frames that flash most against the frames around them
     {

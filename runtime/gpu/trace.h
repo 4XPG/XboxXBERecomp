@@ -85,6 +85,7 @@ enum Rec : uint8_t {
     kSkip,     // u64 ns: a refresh without a frame, the GPU behind
     kGpu,      // GpuTime: a shown frame's GPU time, a few frames late
     kMark,     // Bookmark
+    kPace,     // Pace: what paced the frames, at the start, each segment's and on a change (not in older traces)
 };
 
 // a segment's start: where playback of a saved rolling buffer begins its counts
@@ -114,6 +115,17 @@ struct GpuTime {
     uint32_t pad = 0;
 };
 static_assert(sizeof(GpuTime) == 16);
+
+// what paced the frames shown: the settings and rates as they were. Traces from before it paced the title at the
+// console's rate and the frames between at the monitor's refresh.
+struct Pace {
+    uint64_t ns = 0;            // since the recording started
+    uint32_t interp_cap = 1;    // interp_fps_cap: 0 unlimited, 1 the monitor's refresh, else frames a second
+    uint32_t fps_cap = 2;       // fps_cap, the title's without interpolation: 0 unlimited, 1 the refresh, 2 the console's
+    uint32_t monitor_hz = 0, console_hz = 60;
+    uint8_t vsync = 1, interp = 0, pad[6] = {};
+};
+static_assert(sizeof(Pace) == 32);
 
 enum MarkWhy : uint8_t { kMarkUser, kMarkTitleGap, kMarkShowGap, kMarkSkip };
 struct Bookmark {
