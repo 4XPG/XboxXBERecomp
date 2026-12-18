@@ -236,6 +236,22 @@ constexpr int kRampBlue = 512;
 
 // diagnostics
 bool CaptureOn();  // F3 captures only with diag::CaptureDir set
+
+// FSR 1 EASU constants for an input at in_w x in_h upscaled to an output viewport of out_w x out_h pixels
+// (ffxFsrPopulateEasuConstants, bit patterns of floats in con[4][4])
+struct FsrConstants {
+    uint32_t con[4][4];
+};
+FsrConstants FsrEasuConstants(float in_w, float in_h, float out_w, float out_h);
+// the EASU pass's cbuffer: the constants, then the output viewport's top-left in back buffer pixels and the
+// input size in pixels
+struct FsrCb {
+    uint32_t con[16];
+    float vpoff[2];
+    float tsz[2];
+};
+// TAA jitter for a frame count: subpixel offsets in (-0.5, 0.5) on each axis (Halton 2 and 3)
+void TaaJitter(uint64_t frame, float& x, float& y);
 void LogPerf();    // once a second with diag::Perf
 
 // guest values
@@ -271,6 +287,10 @@ void KeyBlend(const State& s, PsoKey& k);
 void KeyDepthStencil(const State& s, const Assembled& a, const TargetBase* ds, PsoKey& k);
 void KeyRasterizer(const State& s, const Assembled& a, PsoKey& k);
 bool UnitTexcoords(const Assembled& a);
+// HUD upscale: the pixel shader pull keys of a draw, and the CPU half-texel inset of a single-stage
+// pretransformed sprite's UVs (true when it moved any; then the pull of stage 0 is off)
+void SpriteUvKey(const State& s, const StageInfo& stages, Assembled& a, PixelKey& pk);
+bool PullSpriteUvs(const State& s, Assembled& a, const StageInfo& stages);
 bool AnyStageWraps(const State& s);
 D3D_PRIMITIVE_TOPOLOGY PrimitiveTopology(const Assembled& a);
 bool SpriteOnStage3(const State& s, uint32_t prim);

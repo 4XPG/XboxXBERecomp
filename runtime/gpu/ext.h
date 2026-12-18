@@ -65,6 +65,8 @@ class Extension {
 public:
     virtual ~Extension() = default;
     virtual const ShaderHooks* Shaders() const { return nullptr; }
+    // true when any hook below needs the D3D12 backend (its Context): the renderer choice then stays D3D12
+    virtual bool D3D12Only() const { return true; }
     // settings at init and each present; true remakes every target
     virtual bool Settings() { return false; }
     // after Init, and after the targets were dropped for a remake

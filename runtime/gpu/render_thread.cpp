@@ -109,7 +109,9 @@ uint64_t Ns(Clock::time_point t) { return uint64_t(std::chrono::duration_cast<st
 
 class Threaded final : public Backend {
 public:
-    // live: inner follows the renderer setting and falls back to the others; renderer: the one inner is.
+    // live: inner falls back to the others when it fails to start or loses the GPU; renderer: the one inner is.
+    // The setting itself is read once, at boot: changing it in the overlay applies at the next start (swapping
+    // the backend under a running title freezes it, as the new swap chain meets the old one's window).
     // player: a trace's commands run on the caller's thread (PlayTrace), no worker thread
     Threaded(std::unique_ptr<Backend> inner, bool live, app::Renderer renderer, bool player = false)
         : inner_(std::move(inner)), live_(live), renderer_(renderer), ranges_(StateRanges()), player_(player) {
@@ -226,11 +228,8 @@ public:
         presents_++;
         last_present_ = id;
         if (!live_) return;
-        if (inner_->Lost()) {
-            Recover();
-        } else if (Renderer(app::Get().renderer) != renderer_) {
-            SwapRenderer();
-        }
+        // no swap on a setting change: the renderer is the boot's, and the overlay's choice applies next start
+        if (inner_->Lost()) Recover();
     }
 
     void Sync(uint32_t data, uint32_t) override { ReadBack(data, false); }
@@ -278,27 +277,7 @@ public:
     }
 
 private:
-    // on the title's thread with the render thread idle: the title's own calls to inner_ (DeliverLate, WaitGpuFrame)
-    // are on this thread too
-    void SwapRenderer() {
-        app::Renderer want = Renderer(app::Get().renderer);
-        app::Renderer was = renderer_;
-        Wait(Submit(), WaitFor::Flush, nullptr);
-        LOGR("Renderer: %s to %s", app::RendererName(was), app::RendererName(want));
-        inner_.reset();
-        inner_ = CreateRenderer(want);
-        if (!inner_->Init(width_, height_)) {
-            LOGE("Renderer: %s could not be started, back to %s", app::RendererName(want), app::RendererName(was));
-            inner_.reset();
-            inner_ = CreateRenderer(was);
-            if (!inner_->Init(width_, height_)) LOGE("Renderer: %s could not be started again", app::RendererName(was));
-            want = was;
-            app::Get().renderer = was;
-            app::Save();
-        }
-        renderer_ = want;
-        Restarted();
-    }
+
 
     // the first renderer in order that starts, skip aside, and none an extension rules out; the settings keep it
     bool StartOther(app::Renderer skip) {
@@ -587,6 +566,9 @@ private:
     }
 
     void SetInterp(bool on) {
+        // only a backend that replays frames shows in-between ones (D3D12); the others present the title's frames
+        // as they are, or the replay's redraw would land on the next presented frame
+        on = on && inner_->Interpolates();
         if (on == interpolate_ && interp_sent_) return;
         interpolate_ = on;
         interp_sent_ = true;

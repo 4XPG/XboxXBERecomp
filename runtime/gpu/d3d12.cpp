@@ -253,6 +253,7 @@ public:
     void LogInterpStats(const char* why) override;
     void TraceCounters(uint64_t* counters, bool set) override;
     void SetInterpolation(bool on) override { interp_ = on; }
+    bool Interpolates() const override { return true; }
     void SetFrameSink(FrameSink* sink) override { sink_ = sink; }
     void DrainFrames() override;
     uint64_t FramesShown() const override { return frames_shown_; }
@@ -359,12 +360,11 @@ private:
     uint8_t* UploadVertexConstants(const State& s);
     void UploadConstants(const State& s, const DrawShaders& sh, const PsoKey& k, const DrawTextures& stages,
                          GuestExtent size, DrawConstants& c);
-    bool PullSpriteUvs(const State& s, Assembled& a, const DrawTextures& stages);
     void CaptureTextures(const State& s, const DrawTextures& stages);
     void SetTextureViewsAndSamplers(const State& s, const Assembled& a, DrawTextures& stages);
     uint32_t EnsureViewSet(const DrawTextures& stages);
     uint32_t EnsureStageSamplers(const State& s, const DrawTextures& stages, bool clamp, bool fixed);
-    void SetViewportScissor(const State& s, uint32_t gw);
+    void SetViewportScissor(const State& s, uint32_t gw, bool pretransformed = false);
     void SetBlendFactorStencilRef(const State& s);
     void UpdateTargetUsed(uint32_t data);
     void DrawGeometry(const Assembled& a);
@@ -541,6 +541,21 @@ private:
         D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_RENDER_TARGET;
     };
     SmaaPass smaa_[3];
+    // TAA resolve in the final blit: two history targets at render size, ping-ponged; FSR 1 in the final blit
+    SmaaPass taa_[2];
+    uint32_t taa_w_ = 0, taa_h_ = 0;
+    int taa_read_ = 0;
+    bool taa_was_ = false;  // last frame's TAA setting, for the reset when it is switched on
+    bool taa_fresh_ = true;  // the history targets hold nothing of the last frame yet
+    // SMAA/TAA stop at the HUD: resolved once, at the first 2D sprite drawn over the back buffer after the 3D
+    // scene, so text and gauges never enter the history or the edge pass. aa_scene_: the frame drew 3D geometry;
+    // aa_done_: this frame is already resolved (the final blit then leaves it alone)
+    bool aa_scene_ = false, aa_done_ = false;
+    uint32_t aa_bb_ = 0;  // back buffer draws since the scene: 1 the composite, then the HUD
+    bool AaResolve(Target& t);
+    bool EnsureTaa(uint32_t w, uint32_t h);
+    ID3D12Resource* TaaResolve(ID3D12Resource* src, DXGI_FORMAT fmt, D3D12_RESOURCE_STATES& src_state, uint32_t w, uint32_t h);
+    bool FsrFrame(ID3D12Resource* src, DXGI_FORMAT fmt, D3D12_RESOURCE_STATES& src_state, uint32_t src_w, uint32_t src_h, const D3D12_VIEWPORT& vp, uint32_t vw, uint32_t vh);
     ComPtr<ID3D12Resource> smaa_area_, smaa_search_;
     uint32_t smaa_w_ = 0, smaa_h_ = 0;
     std::unordered_map<uint64_t, uint32_t> samplers_;
@@ -1192,6 +1207,40 @@ bool D3D12Backend::EnsureSmaa(uint32_t w, uint32_t h) {
     return true;
 }
 
+
+// SMAA or TAA over the scene, at the first HUD sprite: the resolved picture goes back into t, so the HUD is drawn
+// over it and never into it. False when neither pass ran (the final blit then does it over the whole frame).
+bool D3D12Backend::AaResolve(Target& t) {
+    if (t.ms && t.ms_dirty) Settle(t);
+    static std::atomic<bool> boundary_logged{false};
+    if (!boundary_logged.exchange(true)) LOGR("d3d12: HUD boundary resolve at %ux%u", t.w, t.h);
+    ID3D12Resource* out = nullptr;
+    DXGI_FORMAT out_fmt = kBgra;
+    D3D12_RESOURCE_STATES* out_state = nullptr;
+    if (app::Get().smaa) {
+        if (!SmaaFrame(t)) return false;
+        out = smaa_[2].res.Get();
+        out_state = &smaa_[2].state;
+    } else if (app::Get().taa) {
+        out = TaaResolve(t.res.Get(), t.fmt, t.state, t.w, t.h);
+        if (!out) return false;
+        out_state = &taa_[taa_read_].state;  // TaaResolve flipped the read slot to the one it wrote
+    } else {
+        return false;
+    }
+    Transition(out, *out_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    Transition(t.res.Get(), t.state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    t.state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    SetBlitTarget(Cpu(rtv_heap_.Get(), t.view, rtv_inc_), t.w, t.h);
+    const float uv[4] = {0, 0, 1, 1};
+    Blit(out, out_fmt, uv, {});
+    if (t.ms) t.ms_stale = true, t.ms_dirty = false;  // res written under the twin
+    bound_rt_ = bound_ds_ = nullptr;
+    bound_ms_ = false;
+    binds_ = {};
+    return true;
+}
+
 bool D3D12Backend::SmaaFrame(Target& t) {
     if (!EnsureSmaa(t.w, t.h)) {
         LOG_FIRST(4, "d3d12: SMAA targets unavailable");
@@ -1237,6 +1286,124 @@ bool D3D12Backend::SmaaFrame(Target& t) {
            pass("vsblend", "psblend", smaa_[2], {{t.res.Get(), t.fmt, &t.state}, {smaa_[1].res.Get(), kBgra, &smaa_[1].state}});
     if (!ok) LOG_FIRST(4, "d3d12: SMAA pass failed");
     return ok;
+}
+
+bool D3D12Backend::EnsureTaa(uint32_t w, uint32_t h) {
+    if (taa_w_ == w && taa_h_ == h) return true;
+    for (SmaaPass& t : taa_) {
+        if (t.res) {
+            CurrentFrame().garbage.push_back(t.res);
+            t.res.Reset();
+            free_rtv_.push_back(t.view);
+        }
+    }
+    taa_w_ = taa_h_ = 0;
+    taa_read_ = 0;
+    taa_fresh_ = true;
+    D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+    for (SmaaPass& t : taa_) {
+        D3D12_RESOURCE_DESC td = Texture2DDesc(kBgra, w, h);
+        td.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        t.state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        if (free_rtv_.empty() ||
+            FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, t.state, nullptr, IID_PPV_ARGS(&t.res)))) {
+            LOG_FIRST(4, "d3d12: no TAA targets at %ux%u", w, h);
+            for (SmaaPass& q : taa_)
+                if (q.res) q.res.Reset(), free_rtv_.push_back(q.view);
+            return false;
+        }
+        t.view = free_rtv_.back();
+        free_rtv_.pop_back();
+        dev_->CreateRenderTargetView(t.res.Get(), nullptr, Cpu(rtv_heap_.Get(), t.view, rtv_inc_));
+    }
+    taa_w_ = w;
+    taa_h_ = h;
+    return true;
+}
+
+// TAA in the final blit: src resolved against the history target (this frame's 3x3 neighbourhood clamps it),
+// written to the other history target, which the next frame reads. Null when it cannot run (the plain blit then).
+ID3D12Resource* D3D12Backend::TaaResolve(ID3D12Resource* src, DXGI_FORMAT fmt, D3D12_RESOURCE_STATES& src_state, uint32_t w, uint32_t h) {
+    if (!EnsureTaa(w, h)) return nullptr;
+    auto& pso = blit_psos_[Hash("psmain", 6, Hash("taa", 3))];
+    if (!pso) {
+        uint64_t hh;
+        ID3DBlob* vs = Compile(kTaaResolveHlsl, "vs", "vs_5_0", hh);
+        ID3DBlob* ps = Compile(kTaaResolveHlsl, "psmain", "ps_5_0", hh);
+        if (!vs || !ps) return nullptr;
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC d = FullScreenPipelineDesc(vs, ps, kBgra);
+        if (FAILED(dev_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso)))) return nullptr;
+    }
+    SmaaPass& rd = taa_[taa_read_];
+    SmaaPass& wr = taa_[1 - taa_read_];
+    bool reset = !taa_was_ || taa_fresh_;
+    Transition(src, src_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    Transition(rd.res.Get(), rd.state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    Transition(wr.res.Get(), wr.state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    SetBlitTarget(Cpu(rtv_heap_.Get(), wr.view, rtv_inc_), w, h);
+    uint32_t slot = AllocSrvSlots(2);
+    ID3D12Resource* ress[2] = {src, rd.res.Get()};
+    const DXGI_FORMAT fmts[2] = {fmt, kBgra};
+    for (int i = 0; i < 2; i++) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+        sv.Format = fmts[i];
+        sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        sv.Texture2D.MipLevels = 1;
+        dev_->CreateShaderResourceView(ress[i], &sv, Cpu(srv_heap_.Get(), slot + i, srv_inc_));
+    }
+    const float cb[4] = {0.12f, reset ? 1.0f : 0.0f, float(w), float(h)};
+    Alloc ca = Upload(256, 256);
+    std::memcpy(ca.cpu, cb, sizeof(cb));
+    DrawFullScreen(pso.Get(), ca.gpu, slot);
+    Transition(wr.res.Get(), wr.state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    taa_read_ = 1 - taa_read_;
+    taa_was_ = true;
+    taa_fresh_ = false;
+    return wr.res.Get();
+}
+
+// FSR 1 EASU from src at render size straight to the back buffer in the letterbox viewport. False when its
+// pipeline cannot be made (the plain blit then).
+bool D3D12Backend::FsrFrame(ID3D12Resource* src, DXGI_FORMAT fmt, D3D12_RESOURCE_STATES& src_state, uint32_t src_w, uint32_t src_h,
+                            const D3D12_VIEWPORT& vp, uint32_t vw, uint32_t vh) {
+    auto& pso = blit_psos_[Hash("psmain", 6, Hash("fsr", 3))];
+    if (!pso) {
+        uint64_t hh;
+        ID3DBlob* vs = Compile(kFsrEasuHlsl, "vs", "vs_5_0", hh);
+        ID3DBlob* ps = Compile(kFsrEasuHlsl, "psmain", "ps_5_0", hh);
+        if (!vs || !ps) return false;
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC d = FullScreenPipelineDesc(vs, ps, kBgra);
+        if (FAILED(dev_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso)))) return false;
+    }
+    Transition(src, src_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    uint32_t bi = swap_->GetCurrentBackBufferIndex();
+    D3D12_CPU_DESCRIPTOR_HANDLE rh = Cpu(rtv_heap_.Get(), kRtvCount + bi, rtv_inc_);
+    SetBlitTarget(rh, bb_w_, bb_h_);
+    cl_->RSSetViewports(1, &vp);
+    D3D12_RECT full{0, 0, LONG(bb_w_), LONG(bb_h_)};
+    cl_->RSSetScissorRects(1, &full);
+    uint32_t slot = AllocSrvSlots(1);
+    D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+    sv.Format = fmt;
+    sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    sv.Texture2D.MipLevels = 1;
+    dev_->CreateShaderResourceView(src, &sv, Cpu(srv_heap_.Get(), slot, srv_inc_));
+    FsrCb cb{};
+    FsrConstants k = FsrEasuConstants(float(src_w), float(src_h), float(vw), float(vh));
+    std::memcpy(cb.con, k.con, sizeof(cb.con));
+    cb.vpoff[0] = vp.TopLeftX;
+    cb.vpoff[1] = vp.TopLeftY;
+    cb.tsz[0] = float(src_w);
+    cb.tsz[1] = float(src_h);
+    Alloc ca = Upload(256, 256);
+    std::memcpy(ca.cpu, &cb, sizeof(cb));
+    DrawFullScreen(pso.Get(), ca.gpu, slot);
+    binds_ = {};
+    bound_rt_ = bound_ds_ = nullptr;
+    bound_ms_ = false;
+    return true;
 }
 
 bool D3D12Backend::MsEligible(const Target& t) const {
@@ -2371,10 +2538,17 @@ void D3D12Backend::SetTextureViewsAndSamplers(const State& s, const Assembled& a
 }
 
 // viewport covers the target, the guest viewport is in the shader; scissor clips to it
-void D3D12Backend::SetViewportScissor(const State& s, uint32_t gw) {
+void D3D12Backend::SetViewportScissor(const State& s, uint32_t gw, bool pretransformed) {
     float W = float(bound_rt_ ? bound_rt_->w : bound_ds_->w);
     float H = float(bound_rt_ ? bound_rt_->h : bound_ds_->h);
     D3D12_VIEWPORT vp{0, 0, W, H, 0, 1};
+    // TAA jitter: scene draws rasterize a subpixel off each frame (Halton), HUD and sprites (pretransformed) do not
+    if (app::Get().taa && !pretransformed) {
+        float jx = 0, jy = 0;
+        TaaJitter(frame_, jx, jy);
+        vp.TopLeftX += jx;
+        vp.TopLeftY += jy;
+    }
     D3D12_RECT rect = ViewportScissorRect(s, gw, W, H);
     bool same = binds_.rasterizer && !std::memcmp(&vp, &binds_.viewport, sizeof(vp)) &&
                 !std::memcmp(&rect, &binds_.scissor, sizeof(rect));
@@ -2561,138 +2735,6 @@ constexpr int kSpriteStage = 3;
 // every stage the pixel shader's spriteuv would pull. A tap on a quad edge then lands on the edge texel's
 // centre instead of blending the texel outside the cell, on all four edges, with the interior's bilinear
 // untouched. Returns false when nothing was pulled, and the pixel shader pull applies instead.
-bool D3D12Backend::PullSpriteUvs(const State& s, Assembled& a, const DrawTextures& stages) {
-    if (!a.pretransformed || a.topology != Topology::Triangles || !a.buffer_count) return false;
-    struct Stage {
-        int reg, slot;
-        float hx, hy;
-    };
-    Stage pull[4];
-    int npull = 0;
-    for (int i = 0; i < 4; i++) {
-        // stage 0 only: later stages carry the title's own animated multipliers (a scrolled alpha
-        // window fading a shadow), which an inset would pull back into view
-        if (i) continue;
-        const TexInfo& t = stages.info[i];
-        if (t.kind != kTex2D || t.shadow || (t.flags & (kTexTarget | kTexWide))) continue;
-        if (!s.textures[i]) continue;
-        TextureDesc d;
-        if (!Describe(s.textures[i], d) || !d.width || !d.height) continue;
-        const int reg = 9 + i;  // fixed-function texcoord registers (FvfInputs)
-        if (!(a.regs & (1u << reg))) continue;
-        const VertexElement& el = a.elements[reg];
-        if (el.format != DXGI_FORMAT_R32G32_FLOAT && el.format != DXGI_FORMAT_R32G32B32_FLOAT &&
-            el.format != DXGI_FORMAT_R32G32B32A32_FLOAT)
-            continue;
-        pull[npull++] = {reg, el.buffer, 0.5f / d.width, 0.5f / d.height};
-    }
-    if (!npull) return false;
-    // the submitted vertex sequence as buffer-local indices
-    std::vector<uint32_t> seq;
-    if (a.index_src) {
-        seq.reserve(a.index_count);
-        for (uint32_t k = 0; k < a.index_count; k++) {
-            uint32_t idx;
-            if (a.index16) {
-                uint16_t v;
-                std::memcpy(&v, static_cast<const uint8_t*>(a.index_src) + size_t(k) * 2, 2);
-                idx = v;
-            } else {
-                std::memcpy(&idx, static_cast<const uint8_t*>(a.index_src) + size_t(k) * 4, 4);
-            }
-            seq.push_back(uint32_t(int64_t(idx) + a.base_vertex));
-        }
-    } else {
-        seq.resize(a.draw_count);
-        for (uint32_t k = 0; k < a.draw_count; k++) seq[k] = k;
-    }
-    if (seq.size() < 3) return false;
-    uint32_t maxv = 0;
-    for (uint32_t v : seq) maxv = std::max(maxv, v);
-    // every pulled stream must be writable: copies of guest-memory buffers land in gathered
-    bool copied[16] = {};
-    for (int i = 0; i < npull; i++) {
-        const int slot = pull[i].slot;
-        if (slot >= int(a.buffer_count) || copied[slot]) continue;
-        VertexBuffer& vb = a.buffers[slot];
-        if (!vb.src || !vb.stride || maxv >= vb.bytes / vb.stride) return false;
-        bool writable = !a.vertices.empty() && vb.src == reinterpret_cast<const uint8_t*>(a.vertices.data());
-        if (!writable && !a.gathered[slot].empty() && vb.src == a.gathered[slot].data()) writable = true;
-        if (!writable) {
-            a.gathered[slot].assign(vb.src, vb.src + vb.bytes);
-            vb.src = a.gathered[slot].data();
-        }
-        copied[slot] = true;
-    }
-    auto uv_at = [&](const Stage& st, uint32_t v, float uv[2]) {
-        const VertexBuffer& vb = a.buffers[st.slot];
-        const VertexElement& el = a.elements[st.reg];
-        std::memcpy(uv, vb.src + size_t(v) * vb.stride + el.offset, 2 * sizeof(float));
-    };
-    auto put_uv = [&](const Stage& st, uint32_t v, const float uv[2]) {
-        const VertexBuffer& vb = a.buffers[st.slot];
-        const VertexElement& el = a.elements[st.reg];
-        std::memcpy(const_cast<uint8_t*>(vb.src) + size_t(v) * vb.stride + el.offset, uv, 2 * sizeof(float));
-    };
-    bool any = false;
-    for (int i = 0; i < npull; i++) {
-        const Stage& st = pull[i];
-        std::vector<float> acc(size_t(maxv + 1) * 2, 0.0f);
-        std::vector<uint32_t> cnt(maxv + 1, 0);
-        auto tri = [&](uint32_t ia, uint32_t ib, uint32_t ic) {
-            if (ia == ib || ib == ic || ia == ic) return;
-            float u[3][2];
-            uv_at(st, ia, u[0]);
-            uv_at(st, ib, u[1]);
-            uv_at(st, ic, u[2]);
-            float cross = (u[1][0] - u[0][0]) * (u[2][1] - u[0][1]) - (u[2][0] - u[0][0]) * (u[1][1] - u[0][1]);
-            if (cross == 0.0f) return;
-            // stretched gradients are not cell sprites: their edges are the gradient itself, and an
-            // inset only moves the sample the title's own fades rely on staying put
-            {
-                const VertexElement& pe = a.elements[0];
-                float p[3][2];
-                for (int c = 0; c < 3; c++) {
-                    const uint32_t ids3[3] = {ia, ib, ic};
-                    std::memcpy(p[c], a.buffers[pe.buffer].src + size_t(ids3[c]) * a.buffers[pe.buffer].stride +
-                                          pe.offset,
-                                sizeof(p[c]));
-                }
-                const float sx = std::max({p[0][0], p[1][0], p[2][0]}) - std::min({p[0][0], p[1][0], p[2][0]});
-                const float sy = std::max({p[0][1], p[1][1], p[2][1]}) - std::min({p[0][1], p[1][1], p[2][1]});
-                const float gu = sx > 0 ? (std::max({u[0][0], u[1][0], u[2][0]}) - std::min({u[0][0], u[1][0], u[2][0]})) * (0.5f / st.hx) / sx : 0.0f;
-                const float gv = sy > 0 ? (std::max({u[0][1], u[1][1], u[2][1]}) - std::min({u[0][1], u[1][1], u[2][1]})) * (0.5f / st.hy) / sy : 0.0f;
-                if (gu < 0.25f || gu > 4.0f || gv < 0.25f || gv > 4.0f) return;
-            }
-            const uint32_t ids[3] = {ia, ib, ic};
-            for (int c = 0; c < 3; c++) {
-                for (int k = 0; k < 2; k++) {
-                    const float cen = (u[0][k] + u[1][k] + u[2][k]) / 3.0f;
-                    const float half = k ? st.hy : st.hx;
-                    acc[size_t(ids[c]) * 2 + k] += std::clamp(cen - u[c][k], -half, half);
-                }
-                cnt[ids[c]]++;
-            }
-            any = true;
-        };
-        if (a.strip) {
-            for (size_t k = 0; k + 2 < seq.size(); k++) tri(seq[k], seq[k + 1], seq[k + 2]);
-        } else {
-            for (size_t k = 0; k + 2 < seq.size(); k += 3) tri(seq[k], seq[k + 1], seq[k + 2]);
-        }
-        if (!any) continue;
-        for (uint32_t v = 0; v <= maxv; v++) {
-            if (!cnt[v]) continue;
-            float uv[2];
-            uv_at(st, v, uv);
-            uv[0] += acc[size_t(v) * 2] / cnt[v];
-            uv[1] += acc[size_t(v) * 2 + 1] / cnt[v];
-            put_uv(st, v, uv);
-        }
-    }
-    return any;
-}
-
 void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) {
     if (SpriteOnStage3(s, prim)) {
         Draw(SpriteStageZero(s), prim, start, count, indices);
@@ -2711,12 +2753,29 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     if (CurrentFrame().used > kUploadSize - kUploadReserve) Submit(true);
     if (!BindTargets(s)) return;
     if (ext_ && ext_->Bound(*this, s, bound_rt_, bound_ds_, a.pretransformed) && !BindTargets(s)) return;
+    {
+        // the scene is the 3D target that is not the back buffer: the back buffer's own 3D pass (shadow maps)
+        // comes first and must not count as it. Interpolated replay frames draw the same structure and take the
+        // same boundary: the HUD must stay out of the TAA history there too, and the history must not take the
+        // replay's HUD when the title's frame had none.
+        bool back = bound_rt_ && bound_rt_->gw == guest_w_ && bound_rt_->gh == guest_h_;
+        if (!back && !a.pretransformed && bound_ds_) aa_scene_ = true;
+        if (back && aa_scene_) aa_bb_++;
+    }
 
     // vertex shader
     DrawShaders sh = ClassifyShaders(s, a, count);
     if (sh.prog) EnsureProgramHash(s);
     sh.vkey = VertexKey(s, a, sh);
     EnsureVertexShader(s, a, sh);
+    // the HUD begins: the first fixed-function draw over the back buffer, after the scene (the HUD is FVF 2D
+    // geometry, the scene and its composite are vertex programs). Resolve the scene now, then draw the HUD over
+    // the resolved picture; everything after it stays out of SMAA and TAA.
+    if (aa_scene_ && !aa_done_ && aa_bb_ >= 2 && (!sh.prog || a.pretransformed || SimpleState(s, kMBlendEnable)) &&
+        bound_rt_ && bound_rt_->gw == guest_w_ && bound_rt_->gh == guest_h_ && (app::Get().smaa || app::Get().taa)) {
+        aa_done_ = AaResolve(*bound_rt_);
+        if (!BindTargets(s)) return;  // the passes unbound the back buffer: bind it again for the HUD
+    }
 
     // stage textures, then the pixel shader made for them
     DrawTextures stages;
@@ -2728,23 +2787,9 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
             td.data == mem::VirtualFromPhysical(s.rt.data))
             return;
     }
-    // the CPU inset owns single-stage sprites; a dual-stage draw (an animated multiplier window on
-    // stage 1) samples exactly as written, with no pull on either stage
-    // a texture left bound past fixed function's first disabled stage is not sampled, and does not count
-    int eligible = 0, eligible_stage = -1;
-    for (int i = 0; i < 4; i++) {
-        if (!s.ps && s.tss[size_t(i)][kTssColorOp] <= kTopDisable) break;
-        const TexInfo& t = stages.info[i];
-        if (t.kind == kTex2D && !t.shadow && !(t.flags & (kTexTarget | kTexWide)) && s.textures[i]) {
-            eligible++;
-            eligible_stage = i;
-        }
-    }
-    bool pulled = eligible == 1 && eligible_stage == 0 && PullSpriteUvs(s, a, stages);
     PixelKey pk = MakePixelKey(s, stages.info);
     pk.quad = sh.quad;
-    pk.sprite_uv = a.pretransformed && eligible <= 1 ? 1 : 0;
-    pk.sprite_uv0 = pulled ? 0 : 1;
+    SpriteUvKey(s, stages, a, pk);  // the HUD upscale inset and pull keys (backend_common)
     sh.pkey = Hash(&pk, sizeof(pk));
     EnsurePixelShader(pk, sh);
     if (!sh.vs_code || !sh.ps_code) return;
@@ -2775,7 +2820,7 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
 
     // texture views and samplers, viewport and scissor, blend factor and stencil reference
     SetTextureViewsAndSamplers(s, a, stages);
-    SetViewportScissor(s, size.w);
+    SetViewportScissor(s, size.w, a.pretransformed);
     SetBlendFactorStencilRef(s);
 
     // geometry, counted while the title runs a visibility test
@@ -3072,10 +3117,21 @@ void D3D12Backend::BlitFrame(Target& t) {
     if (t.ms && t.ms_dirty) Settle(t);  // the frame the player sees is res: the twin resolves into it first
     ID3D12Resource* frame = t.res.Get();
     DXGI_FORMAT frame_fmt = t.fmt;
-    if (app::Get().smaa && SmaaFrame(t)) {
+    D3D12_RESOURCE_STATES* frame_state = &t.state;
+    uint32_t in_w = t.w, in_h = t.h;
+    // FSR and TAA run in place of the plain blit, and need no gamma lookup afterwards: with a gamma ramp set
+    // they give way to the blit that applies it
+    bool fsr = app::Get().fsr && !gamma_;
+    // menus (title, options, save/load, mission select, air base, hangar) draw no 3D scene pass: TAA only
+    // resolves frames whose scene it can place at the HUD boundary, so their 2D screens are left unblended
+    bool taa = app::Get().taa && !gamma_ && aa_scene_;
+    if (!app::Get().taa || !aa_scene_) taa_was_ = false;  // the next 3D frame starts a new history
+    if (!fsr && !aa_done_ && app::Get().smaa && SmaaFrame(t)) {
+        // (SMAA under FSR would only double the edge work: EASU supersedes it)
         frame = smaa_[2].res.Get();
         frame_fmt = kBgra;
-        Transition(frame, smaa_[2].state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        frame_state = &smaa_[2].state;
+        Transition(frame, *frame_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         // the passes left their last target bound at guest size: put the back buffer and the letterbox viewport back
         uint32_t bi = swap_->GetCurrentBackBufferIndex();
         D3D12_CPU_DESCRIPTOR_HANDLE rh = Cpu(rtv_heap_.Get(), kRtvCount + bi, rtv_inc_);
@@ -3086,8 +3142,27 @@ void D3D12Backend::BlitFrame(Target& t) {
         cl_->RSSetScissorRects(1, &scissor);
         binds_ = {};
     } else {
-        Transition(frame, t.state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        Transition(frame, *frame_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     }
+    if (taa && !aa_done_) {
+        static std::atomic<bool> fallback_logged{false};
+        if (!fallback_logged.exchange(true)) LOGR("d3d12: TAA over the whole frame, no HUD boundary");
+        if (ID3D12Resource* resolved = TaaResolve(frame, frame_fmt, *frame_state, in_w, in_h)) {
+            frame = resolved;
+            frame_fmt = kBgra;
+            frame_state = &taa_[taa_read_].state;  // TaaResolve flipped the read slot to the one it wrote
+            // the resolve left its target bound at guest size: back buffer and letterbox viewport back
+            uint32_t bi = swap_->GetCurrentBackBufferIndex();
+            D3D12_CPU_DESCRIPTOR_HANDLE rh = Cpu(rtv_heap_.Get(), kRtvCount + bi, rtv_inc_);
+            cl_->OMSetRenderTargets(1, &rh, FALSE, nullptr);
+            bound_rt_ = bound_ds_ = nullptr;
+            bound_ms_ = false;
+            cl_->RSSetViewports(1, &vp);
+            cl_->RSSetScissorRects(1, &scissor);
+            binds_ = {};
+        }
+    }
+    if (fsr && FsrFrame(frame, frame_fmt, *frame_state, in_w, in_h, vp, uint32_t(vw), uint32_t(vh))) return;
     Blit(frame, frame_fmt, uv, {.gamma = gamma_});
 }
 
@@ -3218,6 +3293,9 @@ void D3D12Backend::ShowReplay(const Surface& front) {
     cl_->Reset(CurrentFrame().alloc.Get(), nullptr);
     Begin();
     CountFps();
+    // the next frame's HUD boundary (this one was the replay's)
+    aa_scene_ = aa_done_ = false;
+    aa_bb_ = 0;
 }
 
 // a copy of a target as it is now: the title draws its next frame into the same memory
@@ -3261,9 +3339,10 @@ void D3D12Backend::PresentFrame(const Surface& front, bool show) {
         StartCapture(cap_);
     }
     ResizeSwap();
-    for (auto& [key, tg] : targets_)
-        if (tg.ms && tg.ms_dirty) Settle(tg);
+    // only the presented target settles here: every other reader of a twin settles it first (BindTargetTexture,
+    // Feedback, PrepareCopySource, Snapshot), and every writer settles before writing res
     Target* t = EnsureTarget(front, false);
+    if (t && t->ms && t->ms_dirty) Settle(*t);
     if (t && LatchCpuWrite(*t)) UploadTarget(*t, front);
     if (t) Resolve(*t);
     if (ramp_dirty_) UploadGammaRamp();
@@ -3297,6 +3376,9 @@ void D3D12Backend::PresentFrame(const Surface& front, bool show) {
     if (show) CountFps();
     if (diag::Perf()) LogPerf();
     ApplySettings();
+    // the next frame's HUD boundary
+    aa_scene_ = aa_done_ = false;
+    aa_bb_ = 0;
 }
 
 // the slot is not reused before the caller's wait: the title runs at most one present ahead

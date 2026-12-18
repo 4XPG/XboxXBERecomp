@@ -29,9 +29,11 @@
 #include <backends/imgui_impl_win32.h>
 
 #include "app/app.h"
+#include "app/notice.h"
 #include "core/diag.h"
 #include "core/log.h"
 #include "gpu/backend_common.h"
+#include "gpu/ext.h"  // Extension, g_extension: the Sample hook in BindTexture
 #include "gpu/texturedumper.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
@@ -287,7 +289,7 @@ private:
     void EnsureVertexShader(const State& s, const Assembled& a, DrawShaders& sh);
     bool BindStageTexturesAndTargets(const State& s, DrawTextures& stages);
     ID3D11ShaderResourceView* BindTexture(const State& s, int stage, DrawTextures& stages);
-    ID3D11ShaderResourceView* BindTargetTexture(const State& s, int stage, const TextureDesc& d, Target& t,
+    ID3D11ShaderResourceView* BindTargetTexture(const State& s, int stage, const TextureDesc& d, Target& t, bool box,
                                                 DrawTextures& stages);
     ID3D11ShaderResourceView* BindGuestTexture(const State& s, int stage, const TextureDesc& d, const FormatInfo& fi,
                                                DrawTextures& stages);
@@ -305,7 +307,7 @@ private:
     void UploadConstants(const State& s, const DrawShaders& sh, const PsoKey& k, const DrawTextures& stages,
                          GuestExtent size, DrawConstants& c);
     void SetTextureViewsAndSamplers(const State& s, const Assembled& a, DrawTextures& stages);
-    void SetViewportScissor(const State& s, uint32_t gw);
+    void SetViewportScissor(const State& s, uint32_t gw, bool pretransformed = false);
     void CaptureTextures(const State& s, const DrawTextures& stages);
     void DrawGeometry(const Assembled& a);
     UINT Stream(const void* p, UINT size, UINT align, ComPtr<ID3D11Buffer>& buf);
@@ -344,6 +346,26 @@ private:
     void UploadGammaRamp();
     void DrawFrame(Target* t);
     void BlitFrame(Target& t);
+    // TAA resolve in the final blit: two history targets at render size, ping-ponged; FSR 1 in the final blit
+    struct TaaTarget {
+        ComPtr<ID3D11Texture2D> res;
+        ComPtr<ID3D11RenderTargetView> rtv;
+        ComPtr<ID3D11ShaderResourceView> srv;
+    };
+    TaaTarget taa_[2];
+    uint32_t taa_w_ = 0, taa_h_ = 0;
+    int taa_read_ = 0;
+    bool taa_was_ = false;
+    bool taa_fresh_ = true;
+    // TAA stops at the HUD: resolved once, at the first 2D sprite over the back buffer after the 3D scene, so
+    // text and gauges never enter its history. aa_scene_: the frame drew 3D geometry; aa_done_: resolved already
+    bool aa_scene_ = false, aa_done_ = false;
+    uint32_t aa_bb_ = 0;  // back buffer draws since the scene: 1 the composite, then the HUD
+    bool AaResolve(Target& t);
+    Extension* ext_ = nullptr;  // the game's extension, Sample hook only (its Context hooks are D3D12's)
+    bool EnsureTaa(uint32_t w, uint32_t h);
+    ID3D11ShaderResourceView* TaaResolve(ID3D11ShaderResourceView* src, uint32_t w, uint32_t h);
+    bool FsrBlit(ID3D11ShaderResourceView* src, uint32_t in_w, uint32_t in_h, const D3D11_VIEWPORT& vp, uint32_t vw, uint32_t vh);
     void RenderUi();
     void PollLate();
     void ReleaseOldTextures();
@@ -481,6 +503,7 @@ private:
 };
 
 bool D3D11Backend::Init(uint32_t width, uint32_t height) {
+    ext_ = g_extension.get();
     g_reversed_depth = true;
     guest_w_ = width;
     guest_h_ = height;
@@ -989,14 +1012,17 @@ ID3D11ShaderResourceView* D3D11Backend::BindTexture(const State& s, int stage, D
     info.kind = TextureKind(d);
     info.rect = d.linear;
     // rendered by the GPU: sample the target itself; DXT data loaded over a target's memory is not it
-    auto tit = targets_.find(SizedTargetKey(d.data, fi.depth, d.width, d.height));
+    uint64_t alt = 0;
+    bool box = true;
+    if (ext_) ext_->Sample(d.data, fi.depth, stage, alt, stages.k[stage], box);
+    auto tit = targets_.find(SizedTargetKey(d.data, fi.depth, d.width, d.height) | alt);
     if (tit != targets_.end() && !d.cube && d.depth == 1 && !fi.compressed) {
-        return BindTargetTexture(s, stage, d, tit->second, stages);
+        return BindTargetTexture(s, stage, d, tit->second, box, stages);
     }
     return BindGuestTexture(s, stage, d, fi, stages);
 }
 
-ID3D11ShaderResourceView* D3D11Backend::BindTargetTexture(const State& s, int stage, const TextureDesc& d, Target& t,
+ID3D11ShaderResourceView* D3D11Backend::BindTargetTexture(const State& s, int stage, const TextureDesc& d, Target& t, bool box,
                                                           DrawTextures& stages) {
     TexInfo& info = stages.info[stage];
     if (&t == draw_ds_) return nullptr;
@@ -1012,7 +1038,7 @@ ID3D11ShaderResourceView* D3D11Backend::BindTargetTexture(const State& s, int st
     // a pass shrinking it averages each tap over a console texel, else upscaled taps skip texels and ghost
     Target* rt = FindTarget(s.rt, false);
     float k = float(t.w) / (t.gw * stages.k[stage]);
-    if (!t.depth && k > kUpscaledMin && rt && rt != &t && (t.gw > rt->gw || t.gh > rt->gh)) {
+    if (!t.depth && box && k > kUpscaledMin && rt && rt != &t && (t.gw > rt->gw || t.gh > rt->gh)) {
         stages.wide[stage] = k;
         info.flags |= kTexWide;
     }
@@ -1331,6 +1357,7 @@ void D3D11Backend::UploadConstants(const State& s, const DrawShaders& sh, const 
     FillFogConstants(s, sh.prog, c);
     FillCombinerConstants(s, c);
     FillDepthConstants(s, sh, k, c);
+    c.zparams[3] = TargetScale();  // PixelHlsl: host pixels per console pixel, for a 2D sprite's tap shift
     bool reads_target = stages.rt[0] || stages.rt[1] || stages.rt[2] || stages.rt[3];
     float rt_shift = reads_target ? RenderTargetShift(s, sh, TargetScale()) : 0.0f;
     FillTextureConstants(s, stages, rt_shift, c);
@@ -1400,7 +1427,10 @@ D3D11_SAMPLER_DESC StageSampler(const State& s, int i, const DrawTextures& stage
 void D3D11Backend::SetTextureViewsAndSamplers(const State& s, const Assembled& a, DrawTextures& stages) {
     ctx_->PSSetShaderResources(0, 4, stages.srv);
     bool fixed = !a.pretransformed && !((s.vs_handle & 1) && s.vs && !s.vs->program.empty());
-    bool clamp = AnyStageWraps(s) && UnitTexcoords(a);
+    // UnitTexcoords reads the vertex inputs. A programmable vertex shader may build its texture coordinates from
+    // something else (the water pass tiles them from world position), so only trust the inputs when the fixed
+    // function supplies them, or when the draw is a pretransformed sprite whose coordinates are the inputs.
+    bool clamp = (fixed || a.pretransformed) && AnyStageWraps(s) && UnitTexcoords(a);
     uint32_t aniso = app::Get().aniso;
     D3D11_SAMPLER_DESC sd[4];
     for (int i = 0; i < 4; i++) sd[i] = StageSampler(s, i, stages, clamp, fixed, aniso);
@@ -1416,10 +1446,17 @@ void D3D11Backend::SetTextureViewsAndSamplers(const State& s, const Assembled& a
     ctx_->PSSetSamplers(0, 4, smp);
 }
 
-void D3D11Backend::SetViewportScissor(const State& s, uint32_t gw) {
+void D3D11Backend::SetViewportScissor(const State& s, uint32_t gw, bool pretransformed) {
     float W = float(bound_rt_ ? bound_rt_->w : bound_ds_->w);
     float H = float(bound_rt_ ? bound_rt_->h : bound_ds_->h);
     D3D11_VIEWPORT vp{0, 0, W, H, 0, 1};
+    // TAA jitter: scene draws rasterize a subpixel off each frame, HUD and sprites (pretransformed) do not
+    if (app::Get().taa && !pretransformed) {
+        float jx = 0, jy = 0;
+        TaaJitter(presents_, jx, jy);
+        vp.TopLeftX += jx;
+        vp.TopLeftY += jy;
+    }
     ctx_->RSSetViewports(1, &vp);
     D3D11_RECT rect = ViewportScissorRect(s, gw, W, H);
     ctx_->RSSetScissorRects(1, &rect);
@@ -1491,18 +1528,33 @@ void D3D11Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     g_perf.verts += a.vertex_count;
     g_perf.raw += a.vertices.empty();
     if (!BindTargets(s)) return;
+    {
+        // the scene is the 3D target that is not the back buffer: the back buffer's own 3D pass (shadow maps)
+        // comes first and must not count as it
+        bool back = bound_rt_ && bound_rt_->gw == guest_w_ && bound_rt_->gh == guest_h_;
+        if (!back && !a.pretransformed && bound_ds_) aa_scene_ = true;
+        if (back && aa_scene_) aa_bb_++;
+    }
 
     // vertex shader
     DrawShaders sh = ClassifyShaders(s, a, count);
     if (sh.prog) EnsureProgramHash(s);
     sh.vkey = VertexKey(s, a, sh);
     EnsureVertexShader(s, a, sh);
+    // the HUD begins: the first fixed-function draw over the back buffer, after the scene. Resolve the scene
+    // now, then draw the HUD over the resolved picture; everything after it stays out of TAA.
+    if (aa_scene_ && !aa_done_ && aa_bb_ >= 2 && (!sh.prog || a.pretransformed || SimpleState(s, kMBlendEnable)) &&
+        bound_rt_ && bound_rt_->gw == guest_w_ && bound_rt_->gh == guest_h_ && app::Get().taa) {
+        aa_done_ = AaResolve(*bound_rt_);
+        if (!BindTargets(s)) return;  // the resolve unbound the back buffer: bind it again for the HUD
+    }
 
     // stage textures, then the pixel shader made for them
     DrawTextures stages;
     if (!BindStageTexturesAndTargets(s, stages)) return;
     PixelKey pk = MakePixelKey(s, stages.info);
     pk.quad = sh.quad;
+    SpriteUvKey(s, stages, a, pk);  // the HUD upscale inset and pull keys
     sh.pkey = Hash(&pk, sizeof(pk));
     EnsurePixelShader(pk, sh);
     if (!sh.vs_code || !sh.ps_code) return;
@@ -1531,7 +1583,7 @@ void D3D11Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         CaptureShaders(cap_, s, a, sh, pk);
     }
     SetTextureViewsAndSamplers(s, a, stages);
-    SetViewportScissor(s, size.w);
+    SetViewportScissor(s, size.w, a.pretransformed);
 
     // geometry, counted while the title runs a visibility test
     uint32_t query = BeginCountedDraw(s);
@@ -1851,6 +1903,101 @@ void D3D11Backend::UploadGammaRamp() {
     ctx_->UpdateSubresource(lut_.Get(), 0, nullptr, bgra, kRampBytes, 0);
 }
 
+
+bool D3D11Backend::EnsureTaa(uint32_t w, uint32_t h) {
+    if (taa_w_ == w && taa_h_ == h) return true;
+    for (TaaTarget& t : taa_) t = {};
+    taa_w_ = taa_h_ = 0;
+    taa_read_ = 0;
+    taa_fresh_ = true;
+    for (TaaTarget& t : taa_) {
+        D3D11_TEXTURE2D_DESC td = Texture2DDesc(kBgra, w, h);
+        td.BindFlags |= D3D11_BIND_RENDER_TARGET;
+        if (FAILED(dev_->CreateTexture2D(&td, nullptr, &t.res)) || FAILED(dev_->CreateRenderTargetView(t.res.Get(), nullptr, &t.rtv)) ||
+            FAILED(dev_->CreateShaderResourceView(t.res.Get(), nullptr, &t.srv))) {
+            LOG_FIRST(4, "d3d11: no TAA targets at %ux%u", w, h);
+            for (TaaTarget& q : taa_) q = {};
+            return false;
+        }
+    }
+    taa_w_ = w;
+    taa_h_ = h;
+    return true;
+}
+
+constexpr uint64_t kTaaPassKey = 0x7AA1;
+constexpr uint64_t kFsrPassKey = 0xF571;
+
+// TAA in the final blit: src resolved against the history target, written to the other one. Null when it cannot run.
+ID3D11ShaderResourceView* D3D11Backend::TaaResolve(ID3D11ShaderResourceView* src, uint32_t w, uint32_t h) {
+    if (!EnsureTaa(w, h)) return nullptr;
+    const Pass* pass = EnsurePass(kTaaPassKey, kTaaResolveHlsl, "vs", "psmain");
+    if (!pass) return nullptr;
+    TaaTarget& rd = taa_[taa_read_];
+    TaaTarget& wr = taa_[1 - taa_read_];
+    bool reset = !taa_was_ || taa_fresh_;
+    ID3D11RenderTargetView* rtv = wr.rtv.Get();
+    ctx_->OMSetRenderTargets(1, &rtv, nullptr);
+    D3D11_VIEWPORT vp{0, 0, float(w), float(h), 0, 1};
+    ctx_->RSSetViewports(1, &vp);
+    D3D11_RECT sc{0, 0, LONG(w), LONG(h)};
+    ctx_->RSSetScissorRects(1, &sc);
+    ID3D11ShaderResourceView* views[2] = {src, rd.srv.Get()};
+    ctx_->PSSetShaderResources(0, 2, views);
+    const float cb[4] = {0.12f, reset ? 1.0f : 0.0f, float(w), float(h)};
+    BindPass(*pass, cb, sizeof(cb));
+    ctx_->Draw(3, 0);
+    ID3D11ShaderResourceView* none[2] = {nullptr, nullptr};
+    ctx_->PSSetShaderResources(0, 2, none);
+    taa_read_ = 1 - taa_read_;
+    taa_was_ = true;
+    taa_fresh_ = false;
+    return wr.srv.Get();
+}
+
+// FSR 1 EASU from src at render size straight to the bound back buffer in the letterbox viewport.
+bool D3D11Backend::FsrBlit(ID3D11ShaderResourceView* src, uint32_t in_w, uint32_t in_h, const D3D11_VIEWPORT& vp, uint32_t vw, uint32_t vh) {
+    const Pass* pass = EnsurePass(kFsrPassKey, kFsrEasuHlsl, "vs", "psmain");
+    if (!pass) return false;
+    ctx_->RSSetViewports(1, &vp);
+    D3D11_RECT sc{0, 0, LONG(bb_w_), LONG(bb_h_)};
+    ctx_->RSSetScissorRects(1, &sc);
+    ID3D11ShaderResourceView* views[1] = {src};
+    ctx_->PSSetShaderResources(0, 1, views);
+    FsrCb cb{};
+    FsrConstants k = FsrEasuConstants(float(in_w), float(in_h), float(vw), float(vh));
+    std::memcpy(cb.con, k.con, sizeof(cb.con));
+    cb.vpoff[0] = vp.TopLeftX;
+    cb.vpoff[1] = vp.TopLeftY;
+    cb.tsz[0] = float(in_w);
+    cb.tsz[1] = float(in_h);
+    BindPass(*pass, &cb, sizeof(cb));
+    ctx_->Draw(3, 0);
+    ID3D11ShaderResourceView* none[1] = {nullptr};
+    ctx_->PSSetShaderResources(0, 1, none);
+    return true;
+}
+
+// TAA over the scene, at the first HUD sprite: the resolved picture goes back into t, so the HUD is drawn over it
+// and never into its history. False when the resolve cannot run (the final blit then does it over the whole frame).
+bool D3D11Backend::AaResolve(Target& t) {
+    if (!app::Get().taa) return false;
+    static std::atomic<bool> boundary_logged{false};
+    if (!boundary_logged.exchange(true)) LOGR("d3d11: HUD boundary resolve at %ux%u", t.w, t.h);
+    ID3D11ShaderResourceView* resolved = TaaResolve(t.srv.Get(), t.w, t.h);
+    if (!resolved) return false;
+    ID3D11RenderTargetView* rtv = t.rtv.Get();
+    ctx_->OMSetRenderTargets(1, &rtv, nullptr);
+    D3D11_VIEWPORT vp{0, 0, float(t.w), float(t.h), 0, 1};
+    ctx_->RSSetViewports(1, &vp);
+    D3D11_RECT sc{0, 0, LONG(t.w), LONG(t.h)};
+    ctx_->RSSetScissorRects(1, &sc);
+    const float uv[4] = {0, 0, 1, 1};
+    Blit(resolved, uv, {});
+    bound_rt_ = bound_ds_ = nullptr;
+    return true;
+}
+
 void D3D11Backend::BlitFrame(Target& t) {
     // 16:9 when the console reports a widescreen display, else 4:3
     bool wide = app::Widescreen();
@@ -1864,7 +2011,24 @@ void D3D11Backend::BlitFrame(Target& t) {
     D3D11_RECT scissor{0, 0, LONG(bb_w_), LONG(bb_h_)};
     ctx_->RSSetViewports(1, &vp);
     ctx_->RSSetScissorRects(1, &scissor);
-    Blit(t.srv.Get(), uv, {.gamma = gamma_});
+    // FSR and TAA run in place of the plain blit, and need no gamma lookup afterwards (see D3D12's BlitFrame)
+    bool fsr = app::Get().fsr && !gamma_;
+    // resolved at the HUD already; menus (no 3D scene pass) are left unblended
+    bool taa = app::Get().taa && !gamma_ && !aa_done_ && aa_scene_;
+    if (!app::Get().taa || !aa_scene_) taa_was_ = false;  // the next 3D frame starts a new history
+    ID3D11ShaderResourceView* frame_srv = t.srv.Get();
+    if (taa) {
+        static std::atomic<bool> fallback_logged{false};
+        if (!fallback_logged.exchange(true)) LOGR("d3d11: TAA over the whole frame, no HUD boundary");
+        if (ID3D11ShaderResourceView* resolved = TaaResolve(frame_srv, t.w, t.h)) frame_srv = resolved;
+        // the resolve left its target bound: back buffer, letterbox viewport and scissor back
+        ID3D11RenderTargetView* bb = bb_rtv_.Get();
+        ctx_->OMSetRenderTargets(1, &bb, nullptr);
+        ctx_->RSSetViewports(1, &vp);
+        ctx_->RSSetScissorRects(1, &scissor);
+    }
+    if (fsr && FsrBlit(frame_srv, t.w, t.h, vp, uint32_t(vw), uint32_t(vh))) return;
+    Blit(frame_srv, uv, {.gamma = gamma_});
 }
 
 void D3D11Backend::RenderUi() {
@@ -1872,7 +2036,9 @@ void D3D11Backend::RenderUi() {
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();
     ImGui::NewFrame();
+    app::DrawNotices();
     if (app::kGame.ui) app::kGame.ui(fps_);
+    app::DrawOverlay(fps_);
     ImGui::Render();
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
 }
@@ -1941,6 +2107,9 @@ void D3D11Backend::Present(const Surface& front) {
     CountFps();
     if (diag::Perf()) LogPerf();
     ApplySettings();
+    // the next frame's HUD boundary
+    aa_scene_ = aa_done_ = false;
+    aa_bb_ = 0;
 }
 
 void D3D11Backend::ApplySettings() {

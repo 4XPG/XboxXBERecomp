@@ -73,7 +73,9 @@ struct Settings {
     uint32_t aniso = 0;              // 0 as the game asks
     uint32_t msaa = 0;               // 0 none, 1 2 3 MSAA 2x 4x 8x on the scene
     bool smaa = false;               // SMAA 1x on the finished frame
-    Renderer renderer = DefaultRenderer();  // one that fails to start, or loses the GPU, gives way to the others
+    bool fsr = false;                // FSR 1 EASU upscaling in the final blit, in place of the plain stretch
+    bool taa = false;                // temporal resolve in the final blit: jittered draws, history clamped to this frame
+    Renderer renderer = DefaultRenderer();  // read at boot; one that fails to start, or loses the GPU, gives way to the others
     bool custom_textures = true;     // images in textures\replacement\ beside the exe replace the game's
     bool dump_textures = false;      // each texture once into textures\dumps\ beside the exe
     uint32_t texture_dump_format = 0;  // 0 PNG, 1 DDS

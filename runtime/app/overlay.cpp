@@ -419,6 +419,13 @@ void Display(Settings& s) {
         s.aspect = uint32_t(aspect);
         Save();
     }
+    int rend = int(s.renderer);
+    const char* renders[] = {"Direct3D 11", "Direct3D 12", "Vulkan"};
+    if (RowChoice("Renderer", &rend, renders, 3,
+                  "The graphics renderer; applies at the next start. One that fails to start gives way to the others.")) {
+        s.renderer = Renderer(rend);
+        Save();
+    }
 }
 
 void Graphics(Settings& s) {
@@ -431,7 +438,12 @@ void Graphics(Settings& s) {
         s.render_percent = uint32_t(percents[p]);
         Save();
     }
-    if (RowCheck("Frame interpolation", &s.frame_interpolation, "Frames drawn between the title's at the monitor's refresh; applies at once.")) Save();
+    if (s.renderer != Renderer::D3D12) {
+        RowFixed("Frame interpolation", "Off", "Direct3D 12 only: the other renderers present the game's frames as they are.");
+    } else if (RowCheck("Frame interpolation", &s.frame_interpolation,
+                        "Frames drawn between the title's at the monitor's refresh; applies at once.")) {
+        Save();
+    }
     {
         std::vector<uint32_t> icaps = {kFpsCapRefresh, 60, 120, 144, 240, 0};
         std::vector<std::string> inames = {"Refresh rate", "60", "120", "144", "240", "Unlimited"};
@@ -443,8 +455,8 @@ void Graphics(Settings& s) {
         std::vector<const char*> icnames;
         for (const auto& n : inames) icnames.push_back(n.c_str());
         int ic = int(std::find(icaps.begin(), icaps.end(), s.interp_fps_cap) - icaps.begin());
-        if (!s.frame_interpolation)
-            RowFixed("Interpolated FPS limit", icnames[ic], "Applies only with frame interpolation on.");
+        if (!s.frame_interpolation || s.renderer != Renderer::D3D12)
+            RowFixed("Interpolated FPS limit", icnames[ic], "Applies only with frame interpolation on, on Direct3D 12.");
         else if (RowChoice("Interpolated FPS limit", &ic, icnames.data(), int(icnames.size()),
                            "Paces the frames drawn between the game's; Refresh rate is the usual choice.")) {
             s.interp_fps_cap = icaps[ic];
@@ -492,6 +504,12 @@ void Graphics(Settings& s) {
         Save();
     }
     if (RowCheck("SMAA", &s.smaa, "Smooths the finished frame, HUD included; applies at once.")) Save();
+    if (RowCheck("FSR upscaling", &s.fsr,
+                 "AMD FSR 1 edge-adaptive upscaling of the rendered frame to the display; applies at once. "
+                 "Replaces SMAA while on.")) Save();
+    if (RowCheck("TAA", &s.taa,
+                 "Temporal anti-aliasing: draws jitter by a subpixel and the frame resolves against the last one; "
+                 "applies at once.")) Save();
     if (RowCheck("Show frames per second", &s.show_fps)) Save();
     if (RowCheck("Custom textures", &s.custom_textures, "Apply replacement textures from textures/replacement folder next to executable.")) Save();
     if (RowCheck("Dump textures", &s.dump_textures, "Dump all rendered textures once into textures/dumps folder next to executable.")) Save();

@@ -219,6 +219,44 @@ double PerfMs(PerfClock::time_point t) {
 Perf g_perf;
 
 // F3 captures only with diag::CaptureDir set
+FsrConstants FsrEasuConstants(float in_w, float in_h, float out_w, float out_h) {
+    auto bits = [](float v) {
+        uint32_t u;
+        std::memcpy(&u, &v, 4);
+        return u;
+    };
+    FsrConstants k{};
+    k.con[0][0] = bits(in_w / out_w);
+    k.con[0][1] = bits(in_h / out_h);
+    k.con[0][2] = bits(0.5f * in_w / out_w - 0.5f);
+    k.con[0][3] = bits(0.5f * in_h / out_h - 0.5f);
+    k.con[1][0] = bits(1.0f / in_w);
+    k.con[1][1] = bits(1.0f / in_h);
+    k.con[1][2] = bits(1.0f / in_w);
+    k.con[1][3] = bits(-1.0f / in_h);
+    k.con[2][0] = bits(-1.0f / in_w);
+    k.con[2][1] = bits(2.0f / in_h);
+    k.con[2][2] = bits(1.0f / in_w);
+    k.con[2][3] = bits(2.0f / in_h);
+    k.con[3][0] = bits(0.0f);
+    k.con[3][1] = bits(4.0f / in_h);
+    k.con[3][2] = k.con[3][3] = 0;
+    return k;
+}
+
+void TaaJitter(uint64_t frame, float& x, float& y) {
+    auto halton = [](uint64_t n, uint64_t base) {
+        float f = 1.0f, r = 0.0f;
+        for (; n; n /= base) {
+            f /= float(base);
+            r += f * float(n % base);
+        }
+        return r;
+    };
+    x = halton(frame % 16 + 1, 2) - 0.5f;
+    y = halton(frame % 16 + 1, 3) - 0.5f;
+}
+
 bool CaptureOn() {
     if (diag::CaptureDir().empty()) LOG_FIRST(1, "capture: set XBE_CAPTURE_DIR");
     return !diag::CaptureDir().empty();
@@ -765,19 +803,112 @@ constexpr int kBmpBitCount = 28;
 constexpr int kBmpImageSize = 34;
 constexpr uint32_t kBmpInfoBytes = 40;
 
-void CaptureInputs(CaptureLog& cap, const State& s, const Assembled& a, const DrawConstants& c) {
-    fprintf(cap.file, "\n     verts");
-    uint32_t n = 0;
-    for (int r = 0; r < 16; r++) n += (a.regs >> r) & 1;
-    for (size_t v = 0; v < std::min<size_t>(4, n ? a.vertices.size() / (n * 4) : 0); v++) {
+void CaptureInputs(CaptureLog& cap, const State& s, const Assembled& a, uint32_t count, const DrawConstants& c) {
+    // Log vertices in the order this draw submits them. Dense indexed buffers start at their lowest source index
+    // and use a negative base vertex; converted buffers use a local 32-bit index list.
+    uint32_t n = a.pretransformed ? (a.index_count ? a.index_count : count) : std::min<uint32_t>(count, 12);
+    if (!a.pretransformed && a.index_count) n = std::min(n, a.index_count);
+    fprintf(cap.file, "\n     verts %u/%u", n, count);
+    for (uint32_t i = 0; i < n; i++) {
+        int64_t vertex = i;
+        if (a.index_count) {
+            uint32_t index;
+            if (a.index16) {
+                uint16_t v;
+                std::memcpy(&v, static_cast<const uint8_t*>(a.index_src) + size_t(i) * 2, 2);
+                index = v;
+            } else {
+                std::memcpy(&index, static_cast<const uint8_t*>(a.index_src) + size_t(i) * 4, 4);
+            }
+            vertex = int64_t(index) + a.base_vertex;
+        }
+        fprintf(cap.file, "\n     drawv%u idx %lld", i, static_cast<long long>(vertex));
+        for (int r = 0; r < 16; r++) {
+            if (!((a.regs >> r) & 1)) continue;
+            const VertexElement& el = a.elements[r];
+            const VertexBuffer& vb = a.buffers[el.buffer];
+            uint64_t at = uint64_t(vertex) * vb.stride + el.offset;
+            fprintf(cap.file, " v%d/f%X=", r, el.format);
+            if (!vb.src || vertex < 0 || at > vb.bytes) {
+                fprintf(cap.file, "-");
+                continue;
+            }
+            const uint8_t* p = vb.src + size_t(at);
+            auto floats = [&](int components) {
+                if (at + uint64_t(components) * sizeof(float) > vb.bytes) { fprintf(cap.file, "-"); return; }
+                fprintf(cap.file, "[");
+                for (int k = 0; k < components; k++) {
+                    float value;
+                    std::memcpy(&value, p + size_t(k) * sizeof(float), sizeof(value));
+                    fprintf(cap.file, "%s%g", k ? "," : "", value);
+                }
+                fprintf(cap.file, "]");
+            };
+            switch (el.format) {
+                case DXGI_FORMAT_R32G32B32_FLOAT: floats(3); break;
+                case DXGI_FORMAT_R32G32B32A32_FLOAT: floats(4); break;
+                case DXGI_FORMAT_R32G32_FLOAT: floats(2); break;
+                case DXGI_FORMAT_R32_FLOAT: floats(1); break;
+                case DXGI_FORMAT_B8G8R8A8_UNORM:
+                case DXGI_FORMAT_R8G8B8A8_UNORM: {
+                    if (at + 4 > vb.bytes) { fprintf(cap.file, "-"); break; }
+                    const uint8_t* q = p;
+                    if (el.format == DXGI_FORMAT_B8G8R8A8_UNORM)
+                        fprintf(cap.file, "[%g,%g,%g,%g]", q[2] / 255.0f, q[1] / 255.0f, q[0] / 255.0f,
+                                q[3] / 255.0f);
+                    else
+                        fprintf(cap.file, "[%g,%g,%g,%g]", q[0] / 255.0f, q[1] / 255.0f, q[2] / 255.0f,
+                                q[3] / 255.0f);
+                    break;
+                }
+                default: {
+                    uint32_t bytes = vb.stride > el.offset ? std::min<uint32_t>(vb.stride - el.offset, 16) : 0;
+                    if (at + bytes > vb.bytes) bytes = uint32_t(vb.bytes - at);
+                    fprintf(cap.file, "0x");
+                    for (uint32_t k = 0; k < bytes; k++) fprintf(cap.file, "%02X", p[k]);
+                    break;
+                }
+            }
+        }
+    }
+    // the title's own buffers: each register as its float lanes, a D3DCOLOR as hex
+    for (uint32_t v = 0; a.vertices.empty() && v < std::min<uint32_t>(4, a.vertex_count); v++) {
         fprintf(cap.file, " [");
-        for (uint32_t k = 0; k < n * 4; k++) fprintf(cap.file, " %g", a.vertices[v * n * 4 + k]);
+        for (int r = 0; r < 16; r++) {
+            if (!(a.regs >> r & 1)) continue;
+            const VertexElement& e = a.elements[size_t(r)];
+            const VertexBuffer& vb = a.buffers[e.buffer];
+            size_t at = size_t(v) * vb.stride + e.offset;
+            int lanes = e.format == DXGI_FORMAT_R32_FLOAT            ? 1
+                        : e.format == DXGI_FORMAT_R32G32_FLOAT       ? 2
+                        : e.format == DXGI_FORMAT_R32G32B32_FLOAT    ? 3
+                        : e.format == DXGI_FORMAT_R32G32B32A32_FLOAT ? 4
+                                                                     : 0;
+            if (!vb.src || at + std::max(lanes * 4, 4) > vb.bytes) continue;
+            fprintf(cap.file, " v%d", r);
+            if (!lanes) {
+                uint32_t raw;
+                std::memcpy(&raw, vb.src + at, sizeof(raw));
+                fprintf(cap.file, " %08X", raw);
+            }
+            for (int k = 0; k < lanes; k++) {
+                float f;
+                std::memcpy(&f, vb.src + at + size_t(k) * 4, sizeof(f));
+                fprintf(cap.file, " %g", f);
+            }
+        }
         fprintf(cap.file, " ]");
+    }
+    // each bound stage's states as the draw reads them, in the kTss order
+    for (int t = 0; t < 4; t++) {
+        if (!s.textures[size_t(t)]) continue;
+        fprintf(cap.file, "\n     tss%d", t);
+        for (uint32_t i = 0; i < kTssCount; i++) fprintf(cap.file, " %X", s.tss[size_t(t)][i]);
     }
     for (int r = 0; r < kVsConstants; r++) {
         const auto& v = s.vsc[r];
         if (v[0] || v[1] || v[2] || v[3]) {
-            fprintf(cap.file, "\n     c%d %g %g %g %g", r - kVsConstantBias, v[0], v[1], v[2], v[3]);
+            fprintf(cap.file, "\n     c%d %g %g %g %g", r, v[0], v[1], v[2], v[3]);
         }
     }
     fprintf(cap.file, "\n     pc");
@@ -788,12 +919,13 @@ void CaptureInputs(CaptureLog& cap, const State& s, const Assembled& a, const Dr
 
 // each shader once, as translated
 void CaptureShader(CaptureLog& cap, const char* kind, uint64_t key, const std::string& src) {
-    if (!cap.shaders.insert(key).second) return;
     char name[48];
     snprintf(name, sizeof(name), "%s_%016llX.hlsl", kind, (unsigned long long)key);
-    if (FILE* f = _wfopen((cap.dir / name).c_str(), L"w")) {
-        fwrite(src.data(), 1, src.size(), f);
-        fclose(f);
+    if (cap.shaders.insert(key).second) {
+        if (FILE* f = _wfopen((cap.dir / name).c_str(), L"w")) {
+            fwrite(src.data(), 1, src.size(), f);
+            fclose(f);
+        }
     }
     fprintf(cap.file, "     %s\n", name);
 }
@@ -817,15 +949,24 @@ void StartCapture(CaptureLog& cap) {
 void WriteDrawLine(CaptureLog& cap, const State& s, const DrawCall& d, const PsoKey& k, const DrawConstants& c) {
     fprintf(cap.file,
             "%04u draw rt %08X ds %08X prim %u count %u vs %08X ps %08X blend %u %X %X zen %u %X zwrite %u "
-            "zbias %d %.2f cull %u cw %X c0 %.3f %.3f %.3f %.3f",
+            "zbias %d %.2f cull %u cw %X c0 %.3f %.3f %.3f %.3f | fog %u %.4g %.4g %.4g fc %.3f %.3f %.3f "
+            "misc %.0f %.0f %.0f %.0f",
             cap.i++, s.rt.data, d.ds, d.prim, d.count, s.vs_handle, s.ps ? s.ps->handle : 0, k.blend, k.src, k.dst,
             k.zen, k.zfunc, k.zwrite, k.zbias, k.zslope, k.cull, k.wmask, c.pc[0][0], c.pc[0][1], c.pc[0][2],
-            c.pc[0][3]);
+            c.pc[0][3], uint32_t(c.fog[3]), c.fog[0], c.fog[1], c.fog[2], c.fog_color[0], c.fog_color[1],
+            c.fog_color[2], c.misc[0], c.misc[1], c.misc[2], c.misc[3]);
 }
 
 // small draws: their inputs and constants; then ends the draw's line
 void EndDrawLine(CaptureLog& cap, const State& s, const Assembled& a, uint32_t count, const DrawConstants& c) {
-    if (count <= kQuadVertices) CaptureInputs(cap, s, a, c);
+    // Keep the depth-fade pass, small draws, and the three confirmed coastal texture draws in the capture.
+    TextureDesc td{};
+    bool shoreline = s.textures[0] && Describe(s.textures[0], td) &&
+                     (td.data == 0x82667000 || td.data == 0x8258F000 || td.data == 0x82626000);
+    // pretransformed draws: every vertex, for the HUD upscale line geometry (temporary diagnostic)
+    bool fontdump = a.pretransformed;
+    if (count <= kQuadVertices || shoreline || fontdump || (s.ps && s.ps->handle == 0xB0104C20))
+        CaptureInputs(cap, s, a, count, c);
     fputc('\n', cap.file);
 }
 
@@ -854,7 +995,9 @@ void WriteBmp(const CaptureLog& cap, const char* name, const std::vector<uint8_t
     fclose(f);
 }
 
-app::Renderer Renderer(app::Renderer setting) { return g_extension ? app::Renderer::D3D12 : setting; }
+app::Renderer Renderer(app::Renderer setting) {
+    return g_extension && g_extension->D3D12Only() ? app::Renderer::D3D12 : setting;
+}
 
 std::unique_ptr<Backend> CreateRenderer(app::Renderer setting) {
     switch (Renderer(setting)) {
@@ -924,6 +1067,159 @@ float SdrWhiteNits(HMONITOR mon) {
         return float(white.SDRWhiteLevel) * kSdrWhiteUnit;
     }
     return kDefaultPaperNits;
+}
+
+bool PullSpriteUvs(const State& s, Assembled& a, const StageInfo& stages) {
+    if (!a.pretransformed || a.topology != Topology::Triangles || !a.buffer_count) return false;
+    struct Stage {
+        int reg, slot;
+        float hx, hy;
+    };
+    Stage pull[4];
+    int npull = 0;
+    for (int i = 0; i < 4; i++) {
+        // stage 0 only: later stages carry the title's own animated multipliers (a scrolled alpha
+        // window fading a shadow), which an inset would pull back into view
+        if (i) continue;
+        const TexInfo& t = stages.info[i];
+        if (t.kind != kTex2D || t.shadow || (t.flags & (kTexTarget | kTexWide))) continue;
+        if (!s.textures[i]) continue;
+        TextureDesc d;
+        if (!Describe(s.textures[i], d) || !d.width || !d.height) continue;
+        const int reg = 9 + i;  // fixed-function texcoord registers (FvfInputs)
+        if (!(a.regs & (1u << reg))) continue;
+        const VertexElement& el = a.elements[reg];
+        if (el.format != DXGI_FORMAT_R32G32_FLOAT && el.format != DXGI_FORMAT_R32G32B32_FLOAT &&
+            el.format != DXGI_FORMAT_R32G32B32A32_FLOAT)
+            continue;
+        pull[npull++] = {reg, el.buffer, 0.5f / d.width, 0.5f / d.height};
+    }
+    if (!npull) return false;
+    // the submitted vertex sequence as buffer-local indices
+    std::vector<uint32_t> seq;
+    if (a.index_src) {
+        seq.reserve(a.index_count);
+        for (uint32_t k = 0; k < a.index_count; k++) {
+            uint32_t idx;
+            if (a.index16) {
+                uint16_t v;
+                std::memcpy(&v, static_cast<const uint8_t*>(a.index_src) + size_t(k) * 2, 2);
+                idx = v;
+            } else {
+                std::memcpy(&idx, static_cast<const uint8_t*>(a.index_src) + size_t(k) * 4, 4);
+            }
+            seq.push_back(uint32_t(int64_t(idx) + a.base_vertex));
+        }
+    } else {
+        seq.resize(a.draw_count);
+        for (uint32_t k = 0; k < a.draw_count; k++) seq[k] = k;
+    }
+    if (seq.size() < 3) return false;
+    uint32_t maxv = 0;
+    for (uint32_t v : seq) maxv = std::max(maxv, v);
+    // every pulled stream must be writable: copies of guest-memory buffers land in gathered
+    bool copied[16] = {};
+    for (int i = 0; i < npull; i++) {
+        const int slot = pull[i].slot;
+        if (slot >= int(a.buffer_count) || copied[slot]) continue;
+        VertexBuffer& vb = a.buffers[slot];
+        if (!vb.src || !vb.stride || maxv >= vb.bytes / vb.stride) return false;
+        bool writable = !a.vertices.empty() && vb.src == reinterpret_cast<const uint8_t*>(a.vertices.data());
+        if (!writable && !a.gathered[slot].empty() && vb.src == a.gathered[slot].data()) writable = true;
+        if (!writable) {
+            a.gathered[slot].assign(vb.src, vb.src + vb.bytes);
+            vb.src = a.gathered[slot].data();
+        }
+        copied[slot] = true;
+    }
+    auto uv_at = [&](const Stage& st, uint32_t v, float uv[2]) {
+        const VertexBuffer& vb = a.buffers[st.slot];
+        const VertexElement& el = a.elements[st.reg];
+        std::memcpy(uv, vb.src + size_t(v) * vb.stride + el.offset, 2 * sizeof(float));
+    };
+    auto put_uv = [&](const Stage& st, uint32_t v, const float uv[2]) {
+        const VertexBuffer& vb = a.buffers[st.slot];
+        const VertexElement& el = a.elements[st.reg];
+        std::memcpy(const_cast<uint8_t*>(vb.src) + size_t(v) * vb.stride + el.offset, uv, 2 * sizeof(float));
+    };
+    bool any = false;
+    for (int i = 0; i < npull; i++) {
+        const Stage& st = pull[i];
+        std::vector<float> acc(size_t(maxv + 1) * 2, 0.0f);
+        std::vector<uint32_t> cnt(maxv + 1, 0);
+        auto tri = [&](uint32_t ia, uint32_t ib, uint32_t ic) {
+            if (ia == ib || ib == ic || ia == ic) return;
+            float u[3][2];
+            uv_at(st, ia, u[0]);
+            uv_at(st, ib, u[1]);
+            uv_at(st, ic, u[2]);
+            float cross = (u[1][0] - u[0][0]) * (u[2][1] - u[0][1]) - (u[2][0] - u[0][0]) * (u[1][1] - u[0][1]);
+            if (cross == 0.0f) return;
+            // stretched gradients are not cell sprites: their edges are the gradient itself, and an
+            // inset only moves the sample the title's own fades rely on staying put
+            {
+                const VertexElement& pe = a.elements[0];
+                float p[3][2];
+                for (int c = 0; c < 3; c++) {
+                    const uint32_t ids3[3] = {ia, ib, ic};
+                    std::memcpy(p[c], a.buffers[pe.buffer].src + size_t(ids3[c]) * a.buffers[pe.buffer].stride +
+                                          pe.offset,
+                                sizeof(p[c]));
+                }
+                const float sx = std::max({p[0][0], p[1][0], p[2][0]}) - std::min({p[0][0], p[1][0], p[2][0]});
+                const float sy = std::max({p[0][1], p[1][1], p[2][1]}) - std::min({p[0][1], p[1][1], p[2][1]});
+                const float gu = sx > 0 ? (std::max({u[0][0], u[1][0], u[2][0]}) - std::min({u[0][0], u[1][0], u[2][0]})) * (0.5f / st.hx) / sx : 0.0f;
+                const float gv = sy > 0 ? (std::max({u[0][1], u[1][1], u[2][1]}) - std::min({u[0][1], u[1][1], u[2][1]})) * (0.5f / st.hy) / sy : 0.0f;
+                if (gu < 0.25f || gu > 4.0f || gv < 0.25f || gv > 4.0f) return;
+            }
+            const uint32_t ids[3] = {ia, ib, ic};
+            for (int c = 0; c < 3; c++) {
+                for (int k = 0; k < 2; k++) {
+                    const float cen = (u[0][k] + u[1][k] + u[2][k]) / 3.0f;
+                    const float half = k ? st.hy : st.hx;
+                    acc[size_t(ids[c]) * 2 + k] += std::clamp(cen - u[c][k], -half, half);
+                }
+                cnt[ids[c]]++;
+            }
+            any = true;
+        };
+        if (a.strip) {
+            for (size_t k = 0; k + 2 < seq.size(); k++) tri(seq[k], seq[k + 1], seq[k + 2]);
+        } else {
+            for (size_t k = 0; k + 2 < seq.size(); k += 3) tri(seq[k], seq[k + 1], seq[k + 2]);
+        }
+        if (!any) continue;
+        for (uint32_t v = 0; v <= maxv; v++) {
+            if (!cnt[v]) continue;
+            float uv[2];
+            uv_at(st, v, uv);
+            uv[0] += acc[size_t(v) * 2] / cnt[v];
+            uv[1] += acc[size_t(v) * 2 + 1] / cnt[v];
+            put_uv(st, v, uv);
+        }
+    }
+    return any;
+}
+
+
+// HUD upscale: the pixel shader pull keys of a draw, and the CPU inset of a single-stage pretransformed sprite.
+// sprite_uv: a pretransformed draw with at most one texture stage pulls its taps to the texel centres;
+// sprite_uv0: the pull also applies to stage 0 (only when the CPU inset did not already move the UVs).
+void SpriteUvKey(const State& s, const StageInfo& stages, Assembled& a, PixelKey& pk) {
+    int eligible = 0, eligible_stage = -1;
+    for (int i = 0; i < 4; i++) {
+        if (!s.ps && s.tss[size_t(i)][kTssColorOp] <= kTopDisable) break;
+        const TexInfo& t = stages.info[i];
+        if (t.kind == kTex2D && !t.shadow && !(t.flags & (kTexTarget | kTexWide)) && s.textures[i]) {
+            eligible++;
+            eligible_stage = i;
+        }
+    }
+    // the CPU inset owns single-stage sprites; a dual-stage draw (an animated multiplier window on stage 1)
+    // samples exactly as written, with no pull on either stage
+    bool pulled = eligible == 1 && eligible_stage == 0 && PullSpriteUvs(s, a, stages);
+    pk.sprite_uv = a.pretransformed && eligible <= 1 ? 1 : 0;
+    pk.sprite_uv0 = pulled ? 0 : 1;
 }
 
 }  // namespace gpu

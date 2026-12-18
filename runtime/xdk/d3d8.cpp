@@ -472,7 +472,7 @@ void SetFrameBuffers(const char* caller, uint32_t pp) {
     }
     if (!g_backend) {
         app::Renderer renderer = gpu::Renderer(app::Get().renderer);
-        // the threaded backend keeps the size for a renderer swapped in later
+        // the threaded backend keeps the size for a renderer it falls back to when this one fails to start
         g_backend = gpu::CreateThreadedBackend(gpu::CreateRenderer(renderer), renderer);
         if (!g_backend->Init(w, h)) {
             LOGE("d3d: renderer init failed");

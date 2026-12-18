@@ -36,6 +36,8 @@ public:
     // replay's own, count no pixels and leave guest memory alone; ShowReplay shows the replay's front buffer.
     virtual void EndFrame(const Surface& front) { Present(front); }
     virtual void SetReplay(bool) {}
+    // the renderer can draw and show the in-between frames at all (D3D12): without it the title's frames just present
+    virtual bool Interpolates() const { return false; }
     virtual void ShowReplay(const Surface&) {}
     // the GPU has not finished the in-between frame before the last one shown: the next one waits
     virtual bool ShowBehind() { return false; }
@@ -112,8 +114,8 @@ std::unique_ptr<Backend> CreateRenderer(app::Renderer setting);  // Renderer(set
 std::unique_ptr<Backend> CreateThreadedBackend(std::unique_ptr<Backend> inner);
 // XBE_TRACE_PLAY: a recorded trace through inner on this thread, which owns the window; the process exit code
 int PlayTrace(std::unique_ptr<Backend> inner, const wchar_t* path);
-// as above; a present that finds the setting naming another renderer swaps inner for it, and one that fails to
-// start or loses the GPU gives way to the first of the others that starts. renderer: inner's
+// as above; inner is the renderer's, read from the setting at boot (a change applies at the next start), and
+// gives way to the first of the others that starts when it fails to start or loses the GPU. renderer: inner's
 std::unique_ptr<Backend> CreateThreadedBackend(std::unique_ptr<Backend> inner, app::Renderer renderer);
 
 // perf diagnostic: the title's thread recording for the render thread, and waiting on it

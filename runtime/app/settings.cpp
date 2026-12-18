@@ -78,6 +78,8 @@ void Load() {
     for (uint32_t i = 0; i < kMsaaCount; i++)
         if (msaa == kMsaa[i]) s.msaa = i;
     s.smaa = t["smaa"].value_or(s.smaa);
+    s.fsr = t["fsr"].value_or(s.fsr);
+    s.taa = t["taa"].value_or(s.taa);
     s.renderer = ParseRenderer(t, s.renderer);
     s.custom_textures = t["custom_textures"].value_or(s.custom_textures);
     s.dump_textures = t["dump_textures"].value_or(s.dump_textures);
@@ -143,6 +145,8 @@ toml::table Table() {
                   {"anisotropic_filtering", int64_t(s.aniso)},
                   {"msaa", kMsaa[std::min(s.msaa, 3u)]},
                   {"smaa", s.smaa},
+                  {"fsr", s.fsr},
+                  {"taa", s.taa},
                   {"renderer", kRenderers[uint32_t(s.renderer)]},
                   {"custom_textures", s.custom_textures},
                   {"dump_textures", s.dump_textures},

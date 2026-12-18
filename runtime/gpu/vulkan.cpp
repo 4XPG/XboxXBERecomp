@@ -23,9 +23,11 @@
 #include <backends/imgui_impl_win32.h>
 
 #include "app/app.h"
+#include "app/notice.h"
 #include "core/diag.h"
 #include "core/log.h"
 #include "gpu/backend_common.h"
+#include "gpu/ext.h"  // Extension, g_extension: the Sample hook in BindTexture
 #include "gpu/spirv.h"
 #include "gpu/texturedumper.h"
 #include "kernel/kernel.h"
@@ -626,7 +628,7 @@ private:
     void EnsureVertexShader(const State& s, const Assembled& a, DrawShaders& sh);
     bool BindStageTexturesAndTargets(const State& s, DrawTextures& stages);
     VkImageView BindTexture(const State& s, int stage, DrawTextures& stages);
-    VkImageView BindTargetTexture(const State& s, int stage, const TextureDesc& d, Target& t, DrawTextures& stages);
+    VkImageView BindTargetTexture(const State& s, int stage, const TextureDesc& d, Target& t, bool box, DrawTextures& stages);
     VkImageView BindGuestTexture(const State& s, int stage, const TextureDesc& d, const FormatInfo& fi,
                                  DrawTextures& stages);
     bool CreateTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, uint64_t key);
@@ -645,7 +647,7 @@ private:
                          GuestExtent size, DrawConstants& c, Bindings& b);
     void SetTextureViewsAndSamplers(const State& s, const Assembled& a, const DrawTextures& stages, Bindings& b);
     VkSampler EnsureSampler(const SamplerDesc& d);
-    void SetViewportScissor(const State& s, uint32_t gw);
+    void SetViewportScissor(const State& s, uint32_t gw, bool pretransformed = false);
     void SetBlendFactorStencilRef(const State& s);
     void CaptureTextures(const State& s, const DrawTextures& stages);
     void DrawGeometry(const Assembled& a);
@@ -690,6 +692,21 @@ private:
     bool EnsureOutTargets();
     void DrawHdr10Frame(Target* t, Image& bb);
     void BlitFrame(Target& t);
+    // TAA resolve in the final blit: two history images at render size, ping-ponged; FSR 1 in the final blit
+    Image taa_[2];
+    uint32_t taa_w_ = 0, taa_h_ = 0;
+    int taa_read_ = 0;
+    bool taa_was_ = false;
+    bool taa_fresh_ = true;
+    // TAA stops at the HUD: resolved once, at the first 2D sprite over the back buffer after the 3D scene, so
+    // text and gauges never enter its history. aa_scene_: the frame drew 3D geometry; aa_done_: resolved already
+    bool aa_scene_ = false, aa_done_ = false;
+    uint32_t aa_bb_ = 0;  // back buffer draws since the scene: 1 the composite, then the HUD
+    bool AaResolve(Target& t);
+    Extension* ext_ = nullptr;  // the game's extension, Sample hook only (its Context hooks are D3D12's)
+    bool EnsureTaa(uint32_t w, uint32_t h);
+    Image* TaaResolve(Image& src, uint32_t w, uint32_t h);
+    bool FsrBlit(Image& src, uint32_t in_w, uint32_t in_h, float vp_x, float vp_y, uint32_t vw, uint32_t vh);
     void RenderUi();
     void PresentImage(uint32_t index);
     void ResetFrame();
@@ -856,6 +873,7 @@ private:
 };
 
 bool VulkanBackend::Init(uint32_t width, uint32_t height) {
+    ext_ = g_extension.get();
     g_reversed_depth = true;
     guest_w_ = width;
     guest_h_ = height;
@@ -2029,14 +2047,17 @@ VkImageView VulkanBackend::BindTexture(const State& s, int stage, DrawTextures& 
     info.kind = TextureKind(d);
     info.rect = d.linear;
     // rendered by the GPU: sample the target itself; DXT data loaded over a target's memory is not it
-    auto tit = targets_.find(SizedTargetKey(d.data, fi.depth, d.width, d.height));
+    uint64_t alt = 0;
+    bool box = true;
+    if (ext_) ext_->Sample(d.data, fi.depth, stage, alt, stages.k[stage], box);
+    auto tit = targets_.find(SizedTargetKey(d.data, fi.depth, d.width, d.height) | alt);
     if (tit != targets_.end() && !d.cube && d.depth == 1 && !fi.compressed) {
-        return BindTargetTexture(s, stage, d, tit->second, stages);
+        return BindTargetTexture(s, stage, d, tit->second, box, stages);
     }
     return BindGuestTexture(s, stage, d, fi, stages);
 }
 
-VkImageView VulkanBackend::BindTargetTexture(const State& s, int stage, const TextureDesc& d, Target& t,
+VkImageView VulkanBackend::BindTargetTexture(const State& s, int stage, const TextureDesc& d, Target& t, bool box,
                                              DrawTextures& stages) {
     TexInfo& info = stages.info[stage];
     if (&t == draw_ds_) return VK_NULL_HANDLE;
@@ -2052,7 +2073,7 @@ VkImageView VulkanBackend::BindTargetTexture(const State& s, int stage, const Te
     // a pass shrinking it averages each tap over a console texel, else upscaled taps skip texels and ghost
     Target* rt = FindTarget(s.rt, false);
     float k = float(t.w) / (t.gw * stages.k[stage]);
-    if (!t.depth && k > kUpscaledMin && rt && rt != &t && (t.gw > rt->gw || t.gh > rt->gh)) {
+    if (!t.depth && box && k > kUpscaledMin && rt && rt != &t && (t.gw > rt->gw || t.gh > rt->gh)) {
         stages.wide[stage] = k;
         info.flags |= kTexWide;
     }
@@ -2361,6 +2382,7 @@ bool VulkanBackend::UploadConstants(const State& s, const DrawShaders& sh, const
     FillFogConstants(s, sh.prog, c);
     FillCombinerConstants(s, c);
     FillDepthConstants(s, sh, k, c);
+    c.zparams[3] = TargetScale();  // PixelHlsl: host pixels per console pixel, for a 2D sprite's tap shift
     bool reads_target = stages.rt[0] || stages.rt[1] || stages.rt[2] || stages.rt[3];
     float rt_shift = reads_target ? RenderTargetShift(s, sh, TargetScale()) : 0.0f;
     FillTextureConstants(s, stages, rt_shift, c);
@@ -2474,7 +2496,10 @@ SamplerDesc StageSampler(const State& s, int i, const DrawTextures& stages, bool
 void VulkanBackend::SetTextureViewsAndSamplers(const State& s, const Assembled& a, const DrawTextures& stages,
                                                Bindings& b) {
     bool fixed = !a.pretransformed && !((s.vs_handle & 1) && s.vs && !s.vs->program.empty());
-    bool clamp = AnyStageWraps(s) && UnitTexcoords(a);
+    // UnitTexcoords reads the vertex inputs. A programmable vertex shader may build its texture coordinates from
+    // something else (the water pass tiles them from world position), so only trust the inputs when the fixed
+    // function supplies them, or when the draw is a pretransformed sprite whose coordinates are the inputs.
+    bool clamp = (fixed || a.pretransformed) && AnyStageWraps(s) && UnitTexcoords(a);
     uint32_t aniso = app::Get().aniso;
     for (int i = 0; i < int(kStages); i++) {
         b.views[i] = stages.view[i] ? stages.view[i] : dummy_[stages.info[i].kind].view;
@@ -2483,10 +2508,13 @@ void VulkanBackend::SetTextureViewsAndSamplers(const State& s, const Assembled& 
 }
 
 // viewport covers the target, the guest viewport is in the shader; scissor clips to it
-void VulkanBackend::SetViewportScissor(const State& s, uint32_t gw) {
+void VulkanBackend::SetViewportScissor(const State& s, uint32_t gw, bool pretransformed) {
     float W = float(bound_rt_ ? bound_rt_->w : bound_ds_->w);
     float H = float(bound_rt_ ? bound_rt_->h : bound_ds_->h);
-    SetViewport(0, 0, W, H);
+    // TAA jitter: scene draws rasterize a subpixel off each frame, HUD and sprites (pretransformed) do not
+    float jx = 0, jy = 0;
+    if (app::Get().taa && !pretransformed) TaaJitter(frame_, jx, jy);
+    SetViewport(jx, jy, W, H);
     SetScissor(ViewportScissorRect(s, gw, W, H));
 }
 
@@ -2558,18 +2586,33 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     // a level's first frame may draw everything once: past the ring every upload would be a buffer of its own
     if (CurrentFrame().used > kUploadSize - kUploadReserve) Submit(true);
     if (!BindTargets(s)) return;
+    {
+        // the scene is the 3D target that is not the back buffer: the back buffer's own 3D pass (shadow maps)
+        // comes first and must not count as it
+        bool back = bound_rt_ && bound_rt_->gw == guest_w_ && bound_rt_->gh == guest_h_;
+        if (!back && !a.pretransformed && bound_ds_) aa_scene_ = true;
+        if (back && aa_scene_) aa_bb_++;
+    }
 
     // vertex shader
     DrawShaders sh = ClassifyShaders(s, a, count);
     if (sh.prog) EnsureProgramHash(s);
     sh.vkey = VertexKey(s, a, sh);
     EnsureVertexShader(s, a, sh);
+    // the HUD begins: the first fixed-function draw over the back buffer, after the scene. Resolve the scene
+    // now, then draw the HUD over the resolved picture; everything after it stays out of TAA.
+    if (aa_scene_ && !aa_done_ && aa_bb_ >= 2 && (!sh.prog || a.pretransformed || SimpleState(s, kMBlendEnable)) &&
+        bound_rt_ && bound_rt_->gw == guest_w_ && bound_rt_->gh == guest_h_ && app::Get().taa) {
+        aa_done_ = AaResolve(*bound_rt_);
+        if (!BindTargets(s)) return;  // the resolve left the back buffer unbound: bind it again for the HUD
+    }
 
     // stage textures, then the pixel shader made for them
     DrawTextures stages;
     if (!BindStageTexturesAndTargets(s, stages)) return;
     PixelKey pk = MakePixelKey(s, stages.info);
     pk.quad = sh.quad;
+    SpriteUvKey(s, stages, a, pk);  // the HUD upscale inset and pull keys
     sh.pkey = Hash(&pk, sizeof(pk));
     EnsurePixelShader(pk, sh);
     if (!sh.vs_code || !sh.ps_code) return;
@@ -2597,7 +2640,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     BeginRendering(bound_rt_ ? &bound_rt_->img : nullptr, bound_ds_ ? &bound_ds_->img : nullptr);
     vkCmdBindPipeline(Cmd(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     PushBindings(b);
-    SetViewportScissor(s, size.w);
+    SetViewportScissor(s, size.w, a.pretransformed);
     SetBlendFactorStencilRef(s);
 
     // geometry, counted while the title runs a visibility test
@@ -3084,6 +3127,85 @@ void VulkanBackend::DrawHdr10Frame(Target* t, Image& bb) {
     DrawFullScreen(p, c, sizeof(c), views);
 }
 
+
+bool VulkanBackend::EnsureTaa(uint32_t w, uint32_t h) {
+    if (taa_w_ == w && taa_h_ == h) return true;
+    for (Image& i : taa_)
+        if (i.image) Retire(i);
+    taa_w_ = taa_h_ = 0;
+    taa_read_ = 0;
+    taa_fresh_ = true;
+    VkImageUsageFlags usage = kTextureUsage | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    for (Image& i : taa_) {
+        if (!CreateImage({VK_FORMAT_B8G8R8A8_UNORM, w, h, usage}, i)) {
+            LOG_FIRST(4, "vulkan: no TAA targets at %ux%u", w, h);
+            for (Image& q : taa_)
+                if (q.image) Retire(q);
+            return false;
+        }
+    }
+    taa_w_ = w;
+    taa_h_ = h;
+    return true;
+}
+
+// TAA in the final blit: src resolved against the history image, written to the other one. Null when it cannot run.
+Image* VulkanBackend::TaaResolve(Image& src, uint32_t w, uint32_t h) {
+    if (!EnsureTaa(w, h)) return nullptr;
+    VkPipeline p = EnsurePassPipeline({kTaaResolveHlsl, "vs", "psmain", VK_FORMAT_B8G8R8A8_UNORM});
+    if (!p) return nullptr;
+    Image& rd = taa_[taa_read_];
+    Image& wr = taa_[1 - taa_read_];
+    bool reset = !taa_was_ || taa_fresh_;
+    Transition(src, kReadOnly);
+    Transition(rd, kReadOnly);
+    SetBlitTarget(wr);
+    const VkImageView views[kStages] = {src.view, rd.view};
+    const float cb[4] = {0.12f, reset ? 1.0f : 0.0f, float(w), float(h)};
+    DrawFullScreen(p, cb, sizeof(cb), views);
+    Transition(wr, kReadOnly);
+    taa_read_ = 1 - taa_read_;
+    taa_was_ = true;
+    taa_fresh_ = false;
+    return &wr;
+}
+
+// FSR 1 EASU from src at render size straight to the open back buffer in the letterbox viewport.
+bool VulkanBackend::FsrBlit(Image& src, uint32_t in_w, uint32_t in_h, float vp_x, float vp_y, uint32_t vw, uint32_t vh) {
+    if (!open_color_) return false;
+    VkPipeline p = EnsurePassPipeline({kFsrEasuHlsl, "vs", "psmain", open_color_->format});
+    if (!p) return false;
+    Transition(src, kReadOnly);
+    SetViewport(vp_x, vp_y, float(vw), float(vh));
+    SetScissor({0, 0, LONG(bb_w_), LONG(bb_h_)});
+    const VkImageView views[kStages] = {src.view};
+    FsrCb cb{};
+    FsrConstants k = FsrEasuConstants(float(in_w), float(in_h), float(vw), float(vh));
+    std::memcpy(cb.con, k.con, sizeof(cb.con));
+    cb.vpoff[0] = vp_x;
+    cb.vpoff[1] = vp_y;
+    cb.tsz[0] = float(in_w);
+    cb.tsz[1] = float(in_h);
+    DrawFullScreen(p, &cb, sizeof(cb), views);
+    return true;
+}
+
+// TAA over the scene, at the first HUD sprite: the resolved picture goes back into t, so the HUD is drawn over it
+// and never into its history. False when the resolve cannot run (the final blit then does it over the whole frame).
+bool VulkanBackend::AaResolve(Target& t) {
+    if (!app::Get().taa) return false;
+    static std::atomic<bool> boundary_logged{false};
+    if (!boundary_logged.exchange(true)) LOGR("vulkan: HUD boundary resolve at %ux%u", t.w, t.h);
+    Image* resolved = TaaResolve(t.img, t.w, t.h);
+    if (!resolved) return false;
+    BeginRendering(&t.img, nullptr);
+    SetFullViewport(t.w, t.h);
+    const float uv[4] = {0, 0, 1, 1};
+    Blit(resolved->view, uv, {});
+    bound_rt_ = bound_ds_ = nullptr;
+    return true;
+}
+
 void VulkanBackend::BlitFrame(Target& t) {
     // 16:9 when the console reports a widescreen display, else 4:3
     bool wide = app::Widescreen();
@@ -3095,7 +3217,26 @@ void VulkanBackend::BlitFrame(Target& t) {
     float uv[4] = {0, 0, 1, 1};
     SetViewport((w - vw) / 2, (h - vh) / 2, vw, vh);
     SetScissor({0, 0, LONG(bb_w_), LONG(bb_h_)});
-    Blit(t.img.view, uv, {.gamma = gamma_});
+    // FSR and TAA run in place of the plain blit, and need no gamma lookup afterwards (see D3D12's BlitFrame)
+    bool fsr = app::Get().fsr && !gamma_;
+    // resolved at the HUD already; menus (no 3D scene pass) are left unblended
+    bool taa = app::Get().taa && !gamma_ && !aa_done_ && aa_scene_;
+    if (!app::Get().taa || !aa_scene_) taa_was_ = false;  // the next 3D frame starts a new history
+    Image* frame = &t.img;
+    if (taa) {
+        Image* bb = open_color_;
+        static std::atomic<bool> fallback_logged{false};
+        if (!fallback_logged.exchange(true)) LOGR("vulkan: TAA over the whole frame, no HUD boundary");
+        if (Image* resolved = TaaResolve(*frame, t.w, t.h)) {
+            frame = resolved;
+            // the resolve left its target open: the back buffer and the letterbox viewport back
+            BeginRendering(bb, nullptr);
+            SetViewport((w - vw) / 2, (h - vh) / 2, vw, vh);
+            SetScissor({0, 0, LONG(bb_w_), LONG(bb_h_)});
+        }
+    }
+    if (fsr && FsrBlit(*frame, t.w, t.h, (w - vw) / 2, (h - vh) / 2, uint32_t(vw), uint32_t(vh))) return;
+    Blit(frame->view, uv, {.gamma = gamma_});
 }
 
 void VulkanBackend::RenderUi() {
@@ -3103,7 +3244,9 @@ void VulkanBackend::RenderUi() {
     ImGui_ImplVulkan_NewFrame();
     ImGui_ImplWin32_NewFrame();
     ImGui::NewFrame();
+    app::DrawNotices();
     if (app::kGame.ui) app::kGame.ui(fps_);
+    app::DrawOverlay(fps_);
     ImGui::Render();
     ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), Cmd());
 }
@@ -3191,6 +3334,9 @@ void VulkanBackend::Present(const Surface& front) {
     if (diag::Perf()) LogPerf();
     ApplySettings();
     if (cache_unsaved_ && std::chrono::steady_clock::now() - cache_t_ > kCacheIdle) SavePipelineCache();
+    // the next frame's HUD boundary
+    aa_scene_ = aa_done_ = false;
+    aa_bb_ = 0;
 }
 
 // the slot is not reused before the caller's wait: the title runs at most one present ahead
