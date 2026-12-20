@@ -552,6 +552,12 @@ private:
     // aa_done_: this frame is already resolved (the final blit then leaves it alone)
     bool aa_scene_ = false, aa_done_ = false;
     uint32_t aa_bb_ = 0;  // back buffer draws since the scene: 1 the composite, then the HUD
+    // A replay runs between the title's batches, so it can land in the middle of a title frame: the title frame's
+    // boundary state is set aside for it and put back after (SetReplay), each with a boundary of its own.
+    struct AaBoundary {
+        bool scene = false, done = false;
+        uint32_t bb = 0;
+    } aa_live_;
     bool AaResolve(Target& t);
     bool EnsureTaa(uint32_t w, uint32_t h);
     ID3D12Resource* TaaResolve(ID3D12Resource* src, DXGI_FORMAT fmt, D3D12_RESOURCE_STATES& src_state, uint32_t w, uint32_t h);
@@ -3243,6 +3249,9 @@ void D3D12Backend::SetReplay(bool on) {
     if (on == replay_) return;
     replay_ = on;
     if (on) {
+        aa_live_ = {aa_scene_, aa_done_, aa_bb_};
+        aa_scene_ = aa_done_ = false;
+        aa_bb_ = 0;
         replay_pass_++;
         replay_draws_ = 0;
         replay_partial_ = false;
@@ -3251,6 +3260,9 @@ void D3D12Backend::SetReplay(bool on) {
     } else {
         cap_ = replay_cap_;
         replay_cap_ = CaptureLog{};
+        aa_scene_ = aa_live_.scene;
+        aa_done_ = aa_live_.done;
+        aa_bb_ = aa_live_.bb;
     }
     bound_rt_ = bound_ds_ = nullptr;
     bound_ms_ = false;
