@@ -787,6 +787,7 @@ private:
     void Match() {
         FitFrame();
         arrivals_.clear();
+        pair_best_ = 0;
         std::vector<char> taken(shown_.draws.size());
         Round(&DrawRec::ident, taken);
         Round(&DrawRec::key, taken);
@@ -933,6 +934,13 @@ private:
             fit = best > 0;
             move_ = own;
             move_right_ = own_right;
+            // the frame's camera move when FitFrame has none (StayPut): the one that carried the most
+            if (best > pair_best_) {
+                pair_best_ = best;
+                pair_move_ = own;
+                pair_right_ = own_right;
+                pair_row_ = mrow;
+            }
         }
         pairs_.clear();
         for (size_t j = 0; j < to.size(); j++)
@@ -981,18 +989,31 @@ private:
     // draw, its matrix jumping as the camera swung) was drawn with the new frame's depths, in front of the ground
     // blocks blended back, and covered half the picture but the tall buildings. Moved back by the frame's camera
     // move instead, as a piece that stays put, it is where the new frame puts it as seen from the old camera, among
-    // the rest (Arrivals). One whose own rows moved on steadily is blended as before.
+    // the rest (Arrivals). One whose own rows moved on steadily is blended as before. So is a draw not paired at all
+    // that its group's own fit did not place: the city blocks come into view, drawn at the new camera, stood over
+    // the sea in the same way.
+    // The frame's camera move is FitFrame's, else the one Pair's groups carried the most draws by: FitFrame weighs
+    // groups of up to 256 pairings, and in the city a frame can have none that small (2026-12-20, frames 1101 and
+    // 1104 of the user's trace 20261219_001745_ring).
     void StayPut() {
-        if (!frame_fit_) return;
+        const bool own = frame_fit_;
+        if (!own && !pair_best_) return;
+        const Mat4& move = own ? frame_move_ : pair_move_;
+        const bool right = own ? frame_right_ : pair_right_;
+        const size_t row = own ? frame_row_ : pair_row_;
+        placed_.assign(rec_.draws.size(), 0);
+        for (const Arrival& a : arrivals_) placed_[size_t(a.t)] = 1;
         for (size_t i = 0; i < rec_.draws.size(); i++) {
             DrawRec& d = rec_.draws[i];
-            if (d.match < 0 || d.carried || !d.pos || MatrixRow(d) != frame_row_) continue;
-            const DrawRec& from = shown_.draws[size_t(d.match)];
-            const DrawRec* older =
-                from.match >= 0 && size_t(from.match) < before_.size() ? &before_[size_t(from.match)] : nullptr;
-            if (!Cuts(d, from, older)) continue;
-            d.match = -1;
-            arrivals_.push_back({int32_t(i), frame_row_, frame_move_, frame_right_});
+            if (d.carried || !d.pos || placed_[i] || MatrixRow(d) != row) continue;
+            if (d.match >= 0) {
+                const DrawRec& from = shown_.draws[size_t(d.match)];
+                const DrawRec* older =
+                    from.match >= 0 && size_t(from.match) < before_.size() ? &before_[size_t(from.match)] : nullptr;
+                if (!Cuts(d, from, older)) continue;
+                d.match = -1;
+            }
+            arrivals_.push_back({int32_t(i), row, move, right});
         }
     }
 
@@ -2122,6 +2143,11 @@ private:
     };
     std::vector<Arrival> arrivals_;  // Pair's, for Arrivals
     bool frame_fit_ = false;  // FitFrame's: the move of its largest group that fits, for StayPut
+    size_t pair_best_ = 0;    // Pair's: the move that carried the most draws, and how many, for StayPut
+    Mat4 pair_move_{};
+    bool pair_right_ = true;
+    size_t pair_row_ = 0;
+    std::vector<char> placed_;  // StayPut's: the draws Arrivals has already
     Mat4 frame_move_{};
     bool frame_right_ = true;
     size_t frame_row_ = 0;
