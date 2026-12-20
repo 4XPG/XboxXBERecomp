@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstring>
 #include <mutex>
@@ -258,7 +259,7 @@ float DepthTexel(uint32_t fmt, const uint8_t* p) {
 
 std::mutex g_dirty_lock;
 std::unordered_map<uint32_t, uint64_t> g_dirty;
-uint64_t g_epoch = 1;
+std::atomic<uint64_t> g_epoch{1};
 
 }  // namespace
 
@@ -438,6 +439,8 @@ void MarkDirty(uint32_t res) {
     std::lock_guard<std::mutex> lock(g_dirty_lock);
     g_dirty[data] = ++g_epoch;
 }
+
+uint64_t DirtyMarks() { return g_epoch.load(); }
 
 uint64_t DirtyEpoch(uint32_t data) {
     return trace::Oracle(trace::kDirtyEpoch, data, [&] {

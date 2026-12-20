@@ -2,7 +2,9 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
+#include "app/app.h"
 #include "gpu/state.h"
 
 namespace gpu {
@@ -34,6 +36,8 @@ public:
     // replay's own, count no pixels and leave guest memory alone; ShowReplay shows the replay's front buffer.
     virtual void EndFrame(const Surface& front) { Present(front); }
     virtual void SetReplay(bool) {}
+    // the renderer can draw and show the in-between frames at all (D3D12): without it the title's frames just present
+    virtual bool Interpolates() const { return false; }
     virtual void ShowReplay(const Surface&) {}
     // the GPU has not finished the in-between frame before the last one shown: the next one waits
     virtual bool ShowBehind() { return false; }
@@ -77,20 +81,49 @@ public:
     virtual void SetFrameSink(FrameSink*) {}
     // the frames still in flight to the sink: waits for them
     virtual void DrainFrames() {}
+    // frames shown so far (a FrameSink's index counts the same; TraceReset sets it back to 0)
+    virtual uint64_t FramesShown() const { return 0; }
+    // the last frame shown: how long the swap chain's Present blocked, ms
+    virtual float LastSwapMs() const { return 0; }
+    // GPU time per frame shown, from timestamps around each command list: while on, the frames the GPU is done
+    // with since the last call, oldest first
+    struct GpuTime {
+        uint64_t frame;  // as FramesShown counts it
+        float ms;        // the GPU busy on the lists since the frame before was shown
+    };
+    virtual void SetGpuTiming(bool) {}
+    virtual void TakeGpuTimes(std::vector<GpuTime>&) {}
+    // the GPU was removed, hung or reset: nothing drawn shows again; any thread
+    virtual bool Lost() { return false; }
 
 private:
     uint32_t fence_ = 0;
 };
 
-std::unique_ptr<Backend> CreateBackend();
+std::unique_ptr<Backend> CreateBackend();  // Direct3D 12
+std::unique_ptr<Backend> CreateD3D11Backend();
+std::unique_ptr<Backend> CreateVulkanBackend();
+// a feature level 11_0 device on the hardware adapter the Direct3D 12 renderer uses
+bool D3D12Supported();
+// a Vulkan 1.3 device with what the Vulkan renderer needs
+bool VulkanSupported();
+// the renderer a setting gets: always Direct3D 12 with an extension, which is written for it
+app::Renderer Renderer(app::Renderer setting);
+std::unique_ptr<Backend> CreateRenderer(app::Renderer setting);  // Renderer(setting)'s backend
 // the same backend driven from a thread of its own: calls return once recorded
 std::unique_ptr<Backend> CreateThreadedBackend(std::unique_ptr<Backend> inner);
 // XBE_TRACE_PLAY: a recorded trace through inner on this thread, which owns the window; the process exit code
 int PlayTrace(std::unique_ptr<Backend> inner, const wchar_t* path);
+// as above; inner is the renderer's, read from the setting at boot (a change applies at the next start), and
+// gives way to the first of the others that starts when it fails to start or loses the GPU. renderer: inner's
+std::unique_ptr<Backend> CreateThreadedBackend(std::unique_ptr<Backend> inner, app::Renderer renderer);
 
 // perf diagnostic: the title's thread recording for the render thread, and waiting on it
 inline std::atomic<uint64_t> g_perf_capture_ns{0}, g_perf_wait_ns{0}, g_perf_waits{0};
 inline std::atomic<uint64_t> g_perf_wait_kind_ns[6];  // read-back, resource, fence, flush, copy, next frame
+inline std::atomic<uint64_t> g_wait_total_ns[6];      // the same, never set back: GPU traces take their differences
+// the title's present waiting on the GPU to finish the frame before (WaitGpuFrame), never set back: the pacing log's
+inline std::atomic<uint64_t> g_gpu_wait_total_ns{0};
 inline std::atomic<uint64_t> g_perf_sync_late{0}, g_perf_sync_block{0};  // read-backs the title waited for, by cause
 
 // F3: save the next frame, every draw and target, under diag::CaptureDir

@@ -5,11 +5,13 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
 
+#include "app/notice.h"
 #include "core/log.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
@@ -41,52 +43,37 @@ struct Shadow {
         if (!p) p = std::make_unique<uint8_t[]>(kPage), std::memset(p.get(), 0, kPage);
         return p.get() + (va & (kPage - 1));
     }
-};
-
-struct Writer {
-    FILE* f = nullptr;
-    std::vector<uint8_t> out, pending;
-    std::mutex m;
-    std::condition_variable cv, room;
-    std::deque<std::vector<uint8_t>> queue;
-    size_t queued = 0;
-    bool stop = false;
-    std::thread thread;
-    uint64_t written = 0;
-    Shadow shadow;
-    std::filesystem::path path;
-
-    void Push(bool all) {
-        if (out.size() < kChunk && !all) return;
-        if (out.empty()) return;
-        std::unique_lock lock(m);
-        room.wait(lock, [&] { return queued < kQueueMax; });
-        queued += out.size();
-        queue.push_back(std::move(out));
-        out = {};
-        out.reserve(kChunk + (1u << 20));
-        cv.notify_one();
-    }
-    void Run() {
-        for (;;) {
-            std::vector<uint8_t> b;
-            {
-                std::unique_lock lock(m);
-                cv.wait(lock, [&] { return stop || !queue.empty(); });
-                if (queue.empty()) return;
-                b = std::move(queue.front());
-                queue.pop_front();
-            }
-            fwrite(b.data(), 1, b.size(), f);
-            {
-                std::lock_guard lock(m);
-                queued -= b.size();
-            }
-            room.notify_all();
+    // bytes at va, which may cross pages
+    void Write(uint32_t va, const uint8_t* src, size_t n) {
+        for (uint64_t a = va, end = uint64_t(va) + n; a < end;) {
+            uint32_t piece = uint32_t(std::min<uint64_t>(end - a, kPage - (a & (kPage - 1))));
+            std::memcpy(At(uint32_t(a)), src + (a - va), piece);
+            a += piece;
         }
     }
 };
-Writer* g_w = nullptr;
+
+// records one after another in a buffer, each whole
+template <class F>
+void EachRecord(const std::vector<uint8_t>& b, F&& f) {
+    for (size_t at = 0; at + 5 <= b.size();) {
+        uint32_t n;
+        std::memcpy(&n, &b[at + 1], 4);
+        if (at + 5 + n > b.size()) return;
+        f(Rec(b[at]), &b[at + 5], size_t(n), &b[at]);
+        at += 5 + n;
+    }
+}
+
+bool Zero(const uint8_t* p, size_t n) {
+    uint64_t acc = 0;
+    for (size_t i = 0; i + 8 <= n; i += 8) {
+        uint64_t v;
+        std::memcpy(&v, p + i, 8);
+        acc |= v;
+    }
+    return acc == 0;
+}
 
 void Append(std::vector<uint8_t>& to, Rec type, const std::vector<std::pair<const void*, size_t>>& parts) {
     uint32_t n = 0;
@@ -102,6 +89,211 @@ void Append(std::vector<uint8_t>& to, Rec type, const std::vector<std::pair<cons
     }
 }
 
+struct Writer {
+    enum Kind : uint8_t { kData, kSegEnd, kSave };
+    struct Item {
+        std::vector<uint8_t> b;
+        Kind kind = kData;
+        uint64_t ns = 0;
+        std::filesystem::path path;
+    };
+
+    FILE* f = nullptr;
+    // the render thread's: records so far; the running command's reads and decisions, and its writes; the writes of
+    // the command before, which go out once playback has run it
+    std::vector<uint8_t> out, pending, writes, post;
+    std::mutex m;
+    std::condition_variable cv, room;
+    std::deque<Item> queue;
+    size_t queued = 0;
+    bool stop = false;
+    std::thread thread;
+    uint64_t written = 0;
+    Shadow shadow;
+    std::filesystem::path path;
+
+    // the rolling buffer, the writer thread's
+    bool ring = false;
+    Header header;
+    uint64_t keep_ns = 0, keep_bytes = 0;
+    struct Segment {
+        std::vector<std::vector<uint8_t>> chunks;
+        size_t bytes = 0;
+        Seg info;
+        uint64_t end_ns = 0;
+    };
+    std::deque<Segment> segs;
+    Segment cur;
+    size_t held = 0;
+    Shadow base;                                         // guest memory as the oldest kept segment starts
+    std::map<uint32_t, std::vector<uint8_t>> shaders;   // kVs and kPs records of segments let go, by id
+
+    void Push(bool all, Kind kind = kData, uint64_t ns = 0, const std::filesystem::path& to = {}) {
+        if (kind == kData && (out.size() < kChunk && !all)) return;
+        if (kind == kData && out.empty()) return;
+        std::unique_lock lock(m);
+        room.wait(lock, [&] { return queued < kQueueMax; });
+        queued += out.size();
+        queue.push_back({std::move(out), kind, ns, to});
+        out = {};
+        out.reserve(kChunk + (1u << 20));
+        cv.notify_one();
+    }
+    void Run() {
+        for (;;) {
+            Item it;
+            {
+                std::unique_lock lock(m);
+                cv.wait(lock, [&] { return stop || !queue.empty(); });
+                if (queue.empty()) return;
+                it = std::move(queue.front());
+                queue.pop_front();
+            }
+            size_t n = it.b.size();
+            if (ring) Take(std::move(it));
+            else fwrite(it.b.data(), 1, it.b.size(), f);
+            {
+                std::lock_guard lock(m);
+                queued -= n;
+            }
+            room.notify_all();
+        }
+    }
+
+    void Take(Item&& it) {
+        if (!it.b.empty()) {
+            cur.bytes += it.b.size();
+            cur.chunks.push_back(std::move(it.b));
+        }
+        if (it.kind == kData) return;
+        if (!cur.chunks.empty()) {
+            const auto& first = cur.chunks.front();
+            if (first.size() >= 5 + sizeof(Seg) && first[0] == kSeg) std::memcpy(&cur.info, &first[5], sizeof(Seg));
+            cur.end_ns = it.ns;
+            held += cur.bytes;
+            segs.push_back(std::move(cur));
+            cur = {};
+            Evict();
+        }
+        if (it.kind == kSave) Save(it.path);
+    }
+
+    // the oldest segments into the base image while the rest still cover the time kept, or past the bytes kept
+    void Evict() {
+        while (segs.size() > 1) {
+            bool old = segs.back().end_ns >= segs[1].info.ns + keep_ns;
+            bool big = held > keep_bytes;
+            if (!old && !big) break;
+            Fold(segs.front());
+            held -= segs.front().bytes;
+            segs.pop_front();
+        }
+        RingStats s;
+        s.seconds = segs.empty() ? 0 : double(segs.back().end_ns - segs.front().info.ns) / 1e9;
+        s.bytes = held + base.phys.size() + base.pages.size() * kPage;
+        Publish(s);
+    }
+
+    void Fold(const Segment& s) {
+        for (const auto& c : s.chunks)
+            EachRecord(c, [&](Rec t, const uint8_t* p, size_t n, const uint8_t* rec) {
+                if ((t == kMem || t == kWrote) && n >= 4) {
+                    uint32_t va;
+                    std::memcpy(&va, p, 4);
+                    base.Write(va, p + 4, n - 4);
+                } else if ((t == kVs || t == kPs) && n >= 4) {
+                    uint32_t id;
+                    std::memcpy(&id, p, 4);
+                    shaders[id].assign(rec, p + n);
+                }
+            });
+    }
+
+    void Save(const std::filesystem::path& to) {
+        if (segs.empty()) return;
+        std::error_code ec;
+        std::filesystem::create_directories(to.parent_path(), ec);
+        FILE* o = _wfopen(to.c_str(), L"wb");
+        if (!o) {
+            LOGE("trace: could not write %s", to.string().c_str());
+            app::Notify(app::NoticeKind::Failed, "Rolling buffer NOT saved: could not open %s",
+                        to.filename().string().c_str());
+            return;
+        }
+        uint64_t bytes = 0;
+        auto put = [&](Rec t, const std::vector<std::pair<const void*, size_t>>& parts) {
+            std::vector<uint8_t> b;
+            Append(b, t, parts);
+            fwrite(b.data(), 1, b.size(), o);
+            bytes += b.size();
+        };
+        const Seg& first = segs.front().info;
+        Header h = header;
+        h.presents = first.presents;
+        h.frame = first.frame;
+        h.interp = first.interp;
+        h.warm = 1;
+        put(kHeader, {{&h, sizeof(h)}});
+        for (auto& [id, rec] : shaders) {
+            fwrite(rec.data(), 1, rec.size(), o);
+            bytes += rec.size();
+        }
+        for (uint32_t off = 0; off < base.phys.size(); off += kPage) {
+            if (Zero(&base.phys[off], kPage)) continue;
+            uint32_t va = mem::kContiguousBase + off;
+            put(kMem, {{&va, 4}, {&base.phys[off], kPage}});
+        }
+        for (auto& [va, page] : base.pages) {
+            if (Zero(page.get(), kPage)) continue;
+            put(kMem, {{&va, 4}, {page.get(), kPage}});
+        }
+        std::vector<double> marks;
+        for (const auto& s : segs)
+            for (const auto& c : s.chunks) {
+                fwrite(c.data(), 1, c.size(), o);
+                bytes += c.size();
+                EachRecord(c, [&](Rec t, const uint8_t* p, size_t n, const uint8_t*) {
+                    if (t != kMark || n < sizeof(Bookmark)) return;
+                    Bookmark mk;
+                    std::memcpy(&mk, p, sizeof(mk));
+                    marks.push_back(double(int64_t(mk.ns - first.ns)) / 1e9);
+                });
+            }
+        // a full disk: fwrite fails quietly, so ask before calling it saved
+        bool failed = ferror(o) != 0;
+        failed |= fclose(o) != 0;
+        if (failed) {
+            LOGE("trace: %s not written whole (disk full?)", to.string().c_str());
+            app::Notify(app::NoticeKind::Failed, "Rolling buffer NOT saved: %s not written whole (disk full?)",
+                        to.filename().string().c_str());
+            return;
+        }
+        double seconds = double(segs.back().end_ns - first.ns) / 1e9;
+        app::Notify(app::NoticeKind::Done, "Saved %s (%.1f s, %.0f MB)", to.filename().string().c_str(), seconds,
+                    double(bytes) / 1048576.0);
+        std::string at;
+        for (size_t i = 0; i < marks.size() && i < 12; i++) {
+            char b[24];
+            snprintf(b, sizeof(b), "%s%.1f s", i ? ", " : "", marks[i]);
+            at += b;
+        }
+        if (marks.size() > 12) at += ", ...";
+        LOGR("trace: rolling buffer saved to %s, %.1f s, %.1f MB; %zu marks%s%s", to.string().c_str(), seconds,
+             double(bytes) / 1048576.0, marks.size(),
+             marks.empty() ? "" : " at ", at.c_str());
+    }
+
+    static void Publish(const RingStats& s);
+};
+Writer* g_w = nullptr;
+
+std::mutex g_stats_lock;
+RingStats g_stats;
+void Writer::Publish(const RingStats& s) {
+    std::lock_guard lock(g_stats_lock);
+    g_stats = s;
+}
+
 // playback's cache decisions for the command running
 struct Decision {
     Kind k;
@@ -109,6 +301,21 @@ struct Decision {
     uint64_t v;
 };
 std::deque<Decision> g_decisions;
+
+bool Open(const Header& h) {
+    if (g_w) return false;
+    g_w = new Writer;
+    g_w->shadow.phys.assign(mem::kPhysicalSize, 0);
+    g_w->out.reserve(kChunk + (1u << 20));
+    g_w->header = h;
+    return true;
+}
+
+void Begin() {
+    g_w->thread = std::thread([] { g_w->Run(); });
+    if (!g_w->ring) Emit(kHeader, &g_w->header, sizeof(Header));  // a saved rolling buffer gets its own
+    t_record = true;
+}
 
 }  // namespace
 
@@ -119,18 +326,45 @@ bool Start(const std::filesystem::path& path, const Header& h) {
     FILE* f = _wfopen(path.c_str(), L"wb");
     if (!f) {
         LOGE("trace: could not write %s", path.string().c_str());
+        app::Notify(app::NoticeKind::Failed, "GPU trace NOT started: could not open %s",
+                    path.filename().string().c_str());
         return false;
     }
-    g_w = new Writer;
+    Open(h);
     g_w->f = f;
     g_w->path = path;
-    g_w->shadow.phys.assign(mem::kPhysicalSize, 0);
-    g_w->out.reserve(kChunk + (1u << 20));
-    g_w->thread = std::thread([] { g_w->Run(); });
-    Emit(kHeader, &h, sizeof(h));
-    t_record = true;
+    Begin();
     LOGR("trace: recording to %s", path.string().c_str());
+    app::Notify(app::NoticeKind::Info, "Recording a GPU trace (F4 stops it)");
     return true;
+}
+
+bool StartRing(const Header& h, uint32_t seconds, uint64_t bytes) {
+    if (!Open(h)) return false;
+    g_w->ring = true;
+    g_w->keep_ns = uint64_t(seconds) * 1000000000ull;
+    g_w->keep_bytes = bytes;
+    g_w->base.phys.assign(mem::kPhysicalSize, 0);
+    Writer::Publish({});
+    Begin();
+    LOGR("trace: rolling buffer on, the last %u s (at most %.0f MB); F7 saves it, Ctrl+F7 turns it off", seconds,
+         double(bytes) / 1048576.0);
+    app::Notify(app::NoticeKind::Info, "Rolling buffer on: F7 saves the last %u s", seconds);
+    return true;
+}
+
+void Segment(uint64_t ns) {
+    if (!g_w || !g_w->ring) return;
+    CostScope cost(g_cost_ns);
+    g_w->written += g_w->out.size();
+    g_w->Push(true, Writer::kSegEnd, ns);
+}
+
+void SaveRing(const std::filesystem::path& path, uint64_t ns) {
+    if (!g_w || !g_w->ring) return;
+    CostScope cost(g_cost_ns);
+    g_w->written += g_w->out.size();
+    g_w->Push(true, Writer::kSave, ns, path);
 }
 
 void Stop() {
@@ -138,24 +372,47 @@ void Stop() {
     t_record = false;
     Mark(-1);
     g_w->written += g_w->out.size();
-    g_w->Push(true);
+    if (!g_w->ring) g_w->Push(true);
     {
         std::lock_guard lock(g_w->m);
         g_w->stop = true;
+        if (g_w->ring) g_w->queue.clear();  // unsaved: let go
     }
     g_w->cv.notify_all();
+    g_w->room.notify_all();
     g_w->thread.join();
-    fclose(g_w->f);
-    LOGR("trace: %s written, %.1f MB", g_w->path.string().c_str(), double(g_w->written) / 1048576.0);
+    if (g_w->ring) {
+        LOGR("trace: rolling buffer off");
+        app::Notify(app::NoticeKind::Info, "Rolling buffer off");
+    } else {
+        bool failed = ferror(g_w->f) != 0;
+        failed |= fclose(g_w->f) != 0;
+        std::string name = g_w->path.filename().string();
+        double mb = double(g_w->written) / 1048576.0;
+        if (failed) {
+            LOGE("trace: %s not written whole (disk full?)", g_w->path.string().c_str());
+            app::Notify(app::NoticeKind::Failed, "GPU trace NOT saved whole: %s (disk full?)", name.c_str());
+        } else {
+            LOGR("trace: %s written, %.1f MB", g_w->path.string().c_str(), mb);
+            app::Notify(app::NoticeKind::Done, "Saved %s (%.0f MB)", name.c_str(), mb);
+        }
+    }
     delete g_w;
     g_w = nullptr;
+    Writer::Publish({});
 }
 
 bool Recording() { return g_w != nullptr; }
+bool Ring() { return g_w && g_w->ring; }
 uint64_t Written() { return g_w ? g_w->written + g_w->out.size() : 0; }
+RingStats RingNow() {
+    std::lock_guard lock(g_stats_lock);
+    return g_stats;
+}
 
 void Emit(Rec type, const std::vector<std::pair<const void*, size_t>>& parts) {
     if (!g_w) return;
+    CostScope cost(g_cost_ns);
     Append(g_w->out, type, parts);
     if (g_w->out.size() >= kChunk) {
         g_w->written += g_w->out.size();
@@ -165,10 +422,24 @@ void Emit(Rec type, const std::vector<std::pair<const void*, size_t>>& parts) {
 void Emit(Rec type, const void* body, size_t n) { Emit(type, {{body, n}}); }
 
 void Mark(int32_t at) {
-    if (!g_w || g_w->pending.empty()) return;
-    if (at >= 0) Append(g_w->out, kAt, {{&at, 4}});
-    g_w->out.insert(g_w->out.end(), g_w->pending.begin(), g_w->pending.end());
-    g_w->pending.clear();
+    if (!g_w) return;
+    Writer& w = *g_w;
+    if (w.pending.empty() && w.post.empty() && w.writes.empty()) return;
+    CostScope cost(g_cost_ns);
+    if (!w.pending.empty() || !w.post.empty()) {
+        if (at >= 0) Append(w.out, kAt, {{&at, 4}});
+        // playback has run the commands before this one by now: their writes, then this one's reads
+        w.out.insert(w.out.end(), w.post.begin(), w.post.end());
+        w.post.clear();
+        w.out.insert(w.out.end(), w.pending.begin(), w.pending.end());
+        w.pending.clear();
+    }
+    if (at >= 0) {
+        std::swap(w.post, w.writes);  // this command's, once it has run
+    } else {
+        w.out.insert(w.out.end(), w.writes.begin(), w.writes.end());  // outside a command: as they are
+        w.writes.clear();
+    }
     if (g_w->out.size() >= kChunk) {
         g_w->written += g_w->out.size();
         g_w->Push(false);
@@ -177,6 +448,7 @@ void Mark(int32_t at) {
 
 void NoteRead(uint32_t va, uint32_t n) {
     if (!g_w) return;
+    CostScope cost(g_cost_ns);
     const uint8_t* live = static_cast<const uint8_t*>(kernel::HostPtr(0));
     for (uint64_t a = va, end = uint64_t(va) + n; a < end;) {
         uint32_t piece = uint32_t(std::min<uint64_t>(end - a, kPage - (a & (kPage - 1))));
@@ -195,12 +467,20 @@ void NoteRead(uint32_t va, uint32_t n) {
     }
 }
 
+// the bytes go into the trace as well: a saved rolling buffer's base image needs them, and playback writes what the
+// live run wrote even where its own read-back differs
 void NoteWrite(uint32_t va, uint32_t n) {
     if (!g_w) return;
+    CostScope cost(g_cost_ns);
     const uint8_t* live = static_cast<const uint8_t*>(kernel::HostPtr(0));
     for (uint64_t a = va, end = uint64_t(va) + n; a < end;) {
         uint32_t piece = uint32_t(std::min<uint64_t>(end - a, kPage - (a & (kPage - 1))));
-        std::memcpy(g_w->shadow.At(uint32_t(a)), live + a, piece);
+        uint8_t* sh = g_w->shadow.At(uint32_t(a));
+        if (std::memcmp(sh, live + a, piece)) {
+            std::memcpy(sh, live + a, piece);
+            uint32_t to = Shadow::Canon(uint32_t(a));
+            Append(g_w->writes, kWrote, {{&to, 4}, {live + a, piece}});
+        }
         a += piece;
     }
 }
@@ -250,8 +530,8 @@ bool Reader::Open(const std::filesystem::path& path) {
     if (!f_) return false;
     Rec t;
     std::vector<uint8_t> body;
-    if (!Next(t, body) || t != kHeader || body.size() != sizeof(Header)) return false;
-    std::memcpy(&h_, body.data(), sizeof(Header));
+    if (!Next(t, body) || t != kHeader || body.size() < kHeaderV1) return false;
+    std::memcpy(&h_, body.data(), std::min(body.size(), sizeof(Header)));
     return std::memcmp(h_.magic, "XTRC", 4) == 0;
 }
 
@@ -291,6 +571,26 @@ uint64_t FrameHash(const uint8_t* px, uint32_t w, uint32_t h, uint32_t pitch) {
         a ^= b >> 29;
     }
     return a ^ (b * 0xBF58476D1CE4E5B9ull);
+}
+
+bool SaveBmp(const std::filesystem::path& path, const uint8_t* bgra, uint32_t w, uint32_t h) {
+    FILE* f = _wfopen(path.c_str(), L"wb");
+    if (!f) return false;
+    uint32_t size = w * h * 4;
+    uint8_t hd[54] = {'B', 'M'};  // BITMAPFILEHEADER and BITMAPINFOHEADER, top down 32 bit
+    auto put = [&](int o, uint32_t v) { std::memcpy(hd + o, &v, 4); };
+    put(2, 54 + size);
+    put(10, 54);
+    put(14, 40);
+    put(18, w);
+    put(22, uint32_t(-int32_t(h)));
+    hd[26] = 1;
+    hd[28] = 32;
+    put(34, size);
+    fwrite(hd, 1, sizeof(hd), f);
+    fwrite(bgra, 1, size, f);
+    fclose(f);
+    return true;
 }
 
 }  // namespace gpu::trace

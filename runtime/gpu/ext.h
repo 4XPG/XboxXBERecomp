@@ -16,28 +16,27 @@
 
 #include "gpu/shaders.h"
 #include "gpu/state.h"
+#include "gpu/target.h"
 #include "gpu/texture.h"
 
 namespace gpu {
 
-// a console surface the renderer draws into
-struct Target {
+// a console surface the Direct3D 12 renderer draws into
+struct Target : TargetBase {
     Microsoft::WRL::ComPtr<ID3D12Resource> res;
-    bool depth = false;
-    uint32_t gw = 0, gh = 0, w = 0, h = 0;
     uint32_t view = 0;
     D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
-    uint32_t data = 0, bytes = 0;
-    uint64_t epoch = 0, sig = 0;  // last lock seen, guest memory as last matched
-    bool drawn = false;           // the GPU wrote it since the last readback
-    std::vector<uint8_t> read;    // what Sync left in guest memory
     Microsoft::WRL::ComPtr<ID3D12Resource> fb;  // copy read by draws that sample the target they render to
     D3D12_RESOURCE_STATES fb_state = D3D12_RESOURCE_STATE_COPY_DEST;
-    DXGI_FORMAT fmt = DXGI_FORMAT_B8G8R8A8_UNORM;
-    float range = 1;         // colour held divided by it until the extension resolves the target
-    uint64_t tag = ~0ull;    // the extension's
     uint64_t replay_pass = 0;  // frame interpolation: the replay that last drew it
     uint64_t frame_drawn = ~0ull;  // frame interpolation: the title's frame that last drew it
+    // MSAA twin (Renderer::msaa_): this target's multisampled draw surface, resolved into res when read
+    Microsoft::WRL::ComPtr<ID3D12Resource> ms;
+    uint32_t ms_view = 0;
+    D3D12_RESOURCE_STATES ms_state = D3D12_RESOURCE_STATE_COMMON;
+    bool ms_dirty = false;  // the twin has pixels res does not
+    bool ms_stale = true;   // the twin has no pixels of res yet, and fills from it before its first draw
+    uint32_t ms_samples = 1;  // the twin's sample count, 1 when there is none
 };
 
 // what the renderer lends an extension, on the render thread
@@ -66,6 +65,8 @@ class Extension {
 public:
     virtual ~Extension() = default;
     virtual const ShaderHooks* Shaders() const { return nullptr; }
+    // true when any hook below needs the D3D12 backend (its Context): the renderer choice then stays D3D12
+    virtual bool D3D12Only() const { return true; }
     // settings at init and each present; true remakes every target
     virtual bool Settings() { return false; }
     // after Init, and after the targets were dropped for a remake

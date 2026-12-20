@@ -21,6 +21,7 @@
 #include <backends/imgui_impl_win32.h>
 
 #include "app/app.h"
+#include "app/pace_watch.h"
 #include "core/input.h"
 #include "core/log.h"
 #include "gpu/backend.h"
@@ -40,9 +41,11 @@ namespace app {
 namespace {
 
 HWND g_hwnd = nullptr;
-constexpr UINT kApplyDisplay = WM_APP + 1, kOpenWindow = WM_APP + 2;
+constexpr UINT kApplyDisplay = WM_APP + 1, kOpenWindow = WM_APP + 2, kUpdateCursor = WM_APP + 3;
 constexpr UINT_PTR kInputPumpTimer = 100;  // SDL's device state refreshes on this, the window thread
 bool g_mode_changed = false;
+bool g_cursor_hidden = false;  // our ShowCursor count on this window: true once the cursor is hidden here
+void ApplyCursor();  // below, with the window offset from here
 bool g_apply_posted = false;  // a display apply is waiting in the queue or running
 
 // names a crash address: the module it is in, and the guest function when it is recompiled code
@@ -115,7 +118,7 @@ void DumpThreads() {
 // window thread only
 void ApplyNow() {
     const Settings& s = Get();
-    HMONITOR mon = MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY);
+    HMONITOR mon = static_cast<HMONITOR>(Monitor());
     MONITORINFOEXW mi{};
     mi.cbSize = sizeof(mi);
     GetMonitorInfoW(mon, &mi);
@@ -152,6 +155,7 @@ void ApplyNow() {
         SetWindowLongPtrW(g_hwnd, GWL_STYLE, WS_POPUP | visible);
         SetWindowPos(g_hwnd, HWND_NOTOPMOST, m.left, m.top, m.right - m.left, m.bottom - m.top, SWP_FRAMECHANGED);
     }
+    ApplyCursor();
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -160,15 +164,25 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (ImGui::GetCurrentContext() && ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp)) return 1;
     }
     if (intptr_t result = 0; kGame.message && kGame.message(hwnd, msg, wp, lp, &result)) return result;
+    // a key binding this press takes the key before ImGui sees it
+    if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && !(lp & (1 << 30)) && OverlayOpen() && OverlayKey(uint16_t(wp))) return 0;
     switch (msg) {
         case WM_TIMER:
             if (wp == kInputPumpTimer) input::Pump();
             break;
         case WM_KEYDOWN:
-            if (wp == VK_F3) DumpThreads();
+            if (wp == VK_F1 && !(lp & (1 << 30))) {
+            if (OverlayKey(VK_F1)) return 0;  // a binding takes the press
+            ToggleOverlay();
+            return 0;
+        }
+        if (wp == VK_F3) DumpThreads();
             if (wp == VK_F4 && !(lp & (1 << 30))) gpu::trace::g_toggle = true;  // not on key repeat
             if (wp == VK_F5 && !(lp & (1 << 30))) gpu::g_reset |= 1;
             if (wp == VK_F6 && !(lp & (1 << 30))) gpu::g_reset |= 2;
+            // F7 saves the rolling buffer, Ctrl+F7 turns it on or off
+            if (wp == VK_F7 && !(lp & (1 << 30)))
+                (GetKeyState(VK_CONTROL) & 0x8000 ? gpu::trace::g_ring_toggle : gpu::trace::g_ring_save) = true;
             return 0;
         case WM_ACTIVATE:
             LOGR("window: %s", LOWORD(wp) == WA_INACTIVE ? "inactive" : "active");
@@ -192,6 +206,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 PostMessageW(hwnd, kApplyDisplay, 0, 0);
             }
             break;
+        case kUpdateCursor:
+            ApplyCursor();
+            break;
         case kApplyDisplay:
             if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
             ApplyNow();
@@ -207,6 +224,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
+            // hand the cursor back whatever we hid, so other windows are not left without one
+            if (g_cursor_hidden) {
+                while (ShowCursor(TRUE) < 0) {}
+                g_cursor_hidden = false;
+            }
             PostQuitMessage(0);
             return 0;
     }
@@ -231,12 +253,45 @@ int Instance() {
 
 void* Window() { return g_hwnd; }
 
+bool Foreground() {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    return pid == GetCurrentProcessId();
+}
+
 std::recursive_mutex& UiLock() {
     static std::recursive_mutex m;
     return m;
 }
 
 void ApplyDisplay() { PostMessageW(g_hwnd, kApplyDisplay, 0, 0); }
+
+bool CursorVisible() {
+    return OverlayOpen() || Get().display_mode == DisplayMode::Windowed;
+}
+
+void UpdateCursor() {
+    if (g_hwnd) PostMessageW(g_hwnd, kUpdateCursor, 0, 0);
+}
+
+namespace {
+
+// window thread: keep the counter balanced -- hide once, show once, and only ever for this window's own state.
+// ImGui's own cursor handling (the arrow in windows, the drawn one with the overlay open) still runs per frame;
+// a hidden cursor is one it cannot show either way, and opening the overlay clears the hide first.
+void ApplyCursor() {
+    bool want_visible = CursorVisible();
+    if (want_visible == !g_cursor_hidden) return;
+    if (want_visible) {
+        while (ShowCursor(TRUE) < 0) {}
+        g_cursor_hidden = false;
+    } else {
+        while (ShowCursor(FALSE) >= 0) {}
+        g_cursor_hidden = true;
+    }
+}
+
+}  // namespace
 void OpenGameWindow(bool apply) { SendMessageW(g_hwnd, kOpenWindow, apply, 0); }
 
 namespace {
@@ -275,19 +330,27 @@ void Pace() {
     using clock = std::chrono::steady_clock;
     static clock::time_point next = clock::now();
     g_monitor_refresh.store(RefreshRate(), std::memory_order_relaxed);
-    uint32_t cap = Get().fps_cap;
+    // interpolated, the title keeps the console's rate and interp_fps_cap paces the frames drawn between
+    uint32_t cap = Get().frame_interpolation ? kFpsCapConsole : Get().fps_cap;
     if (cap == kFpsCapRefresh) cap = RefreshRate();
     if (cap == kFpsCapConsole) cap = ConsoleRefresh();
+    pacewatch::Enter(cap);
     auto now = clock::now();
     if (!cap) {
         next = now;
+        pacewatch::Leave({});
         return;
     }
     auto period = std::chrono::nanoseconds(1000000000ull / cap);
     next += period;
     if (next < now - period) next = now;
-    while (clock::now() + std::chrono::milliseconds(2) < next) Sleep(1);
+    while (clock::now() + std::chrono::milliseconds(2) < next) {
+        auto asleep = clock::now();
+        Sleep(1);
+        pacewatch::Slept(clock::now() - asleep);
+    }
     while (clock::now() < next) std::this_thread::yield();
+    pacewatch::Leave(clock::now() - next);
 }
 
 // XBE_TRACE_PLAY: a GPU trace played back without the game, in a window of the recording's size
@@ -331,6 +394,19 @@ int PlayTrace(HINSTANCE inst, const wchar_t* path) {
 
 }  // namespace app
 
+namespace {
+
+// relaunched: the previous instance's window (kernel::Relaunch), so this one opens on the same monitor
+RECT StartRect() {
+    RECT r{0, 0, 1280, 720};
+    RECT from{};
+    const wchar_t* p = std::wcsstr(GetCommandLineW(), L" --window ");
+    if (p && swscanf(p + 10, L"%ld,%ld,%ld,%ld", &from.left, &from.top, &from.right, &from.bottom) == 4) r = from;
+    return r;
+}
+
+}  // namespace
+
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     SetUnhandledExceptionFilter(app::WriteCrashDump);
     std::signal(SIGABRT, [](int) { app::WriteCrashDump(nullptr); });
@@ -364,8 +440,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
     wc.lpszClassName = app::kGame.name;
     RegisterClassExW(&wc);
-    app::g_hwnd = CreateWindowExW(0, wc.lpszClassName, app::kGame.title, WS_POPUP, 0, 0, 1280, 720,
-                                  nullptr, nullptr, inst, nullptr);
+    RECT start = StartRect();
+    app::g_hwnd = CreateWindowExW(0, wc.lpszClassName, app::kGame.title, WS_POPUP, start.left, start.top,
+                                  start.right - start.left, start.bottom - start.top, nullptr, nullptr, inst, nullptr);
     // behind a splash the window stays hidden until the game's first frame; handed over, it is set up hidden
     if (handover) {
         app::ApplyNow();
