@@ -792,6 +792,7 @@ private:
         Round(&DrawRec::key, taken);
         Round(&DrawRec::loose, taken);
         bool gone = MostlyGone(taken);
+        StayPut();
         Arrivals();
         CutTogether();
         if (gone) rec_.cut = true;
@@ -973,6 +974,26 @@ private:
         if (fit)
             for (int32_t t : to)
                 if (rec_.draws[size_t(t)].match < 0) arrivals_.push_back({t, mrow, move_, move_right_});
+    }
+
+    // A draw paired by its keys alone, its position jumped, would be drawn where the new frame has it, at the new
+    // camera among the others blended back toward the old: the sea under the city (vertex program 1f4485d3, one
+    // draw, its matrix jumping as the camera swung) was drawn with the new frame's depths, in front of the ground
+    // blocks blended back, and covered half the picture but the tall buildings. Moved back by the frame's camera
+    // move instead, as a piece that stays put, it is where the new frame puts it as seen from the old camera, among
+    // the rest (Arrivals). One whose own rows moved on steadily is blended as before.
+    void StayPut() {
+        if (!frame_fit_) return;
+        for (size_t i = 0; i < rec_.draws.size(); i++) {
+            DrawRec& d = rec_.draws[i];
+            if (d.match < 0 || d.carried || !d.pos || MatrixRow(d) != frame_row_) continue;
+            const DrawRec& from = shown_.draws[size_t(d.match)];
+            const DrawRec* older =
+                from.match >= 0 && size_t(from.match) < before_.size() ? &before_[size_t(from.match)] : nullptr;
+            if (!Cuts(d, from, older)) continue;
+            d.match = -1;
+            arrivals_.push_back({int32_t(i), frame_row_, frame_move_, frame_right_});
+        }
     }
 
     // Pieces of ground come into view at the new frame: the frame before did not draw them, and they were drawn where
@@ -1218,12 +1239,23 @@ private:
         for (size_t i = 0; i < shown_.draws.size(); i++) groups_[shown_.draws[i].loose].first.push_back(int32_t(i));
         for (size_t i = 0; i < rec_.draws.size(); i++) groups_[rec_.draws[i].loose].second.push_back(int32_t(i));
         moves_.clear();
+        frame_fit_ = false;
+        size_t most = 0;
         for (auto& [k, g] : groups_) {
             if (g.first.empty() || g.second.empty() || moves_.size() >= kFrameMoves) continue;
             size_t mrow = MatrixRow(shown_.draws[size_t(g.first[0])]);
             if (mrow == kNoRow) continue;
             LoadMatrices(g.first, g.second, mrow);
-            if (FitCamera()) moves_.push_back({move_, move_right_});
+            if (!FitCamera()) continue;
+            moves_.push_back({move_, move_right_});
+            // the frame's camera move (StayPut): the largest group's
+            if (size_t n = g.first.size() + g.second.size(); n > most) {
+                most = n;
+                frame_fit_ = true;
+                frame_move_ = move_;
+                frame_right_ = move_right_;
+                frame_row_ = mrow;
+            }
         }
     }
 
@@ -2089,6 +2121,10 @@ private:
         bool right;
     };
     std::vector<Arrival> arrivals_;  // Pair's, for Arrivals
+    bool frame_fit_ = false;  // FitFrame's: the move of its largest group that fits, for StayPut
+    Mat4 frame_move_{};
+    bool frame_right_ = true;
+    size_t frame_row_ = 0;
     static constexpr size_t kNearest = 4096;  // the most pairs Pair weighs in a group
     std::unordered_set<uint32_t> drawn_;  // the targets the title has drawn, by physical address
     static constexpr uint32_t kPhysMask = 0x1FFFFFFF;
