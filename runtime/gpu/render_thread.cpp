@@ -690,6 +690,7 @@ private:
         std::vector<DrawRec> draws;
         Surface front;
         Clock::time_point at{};  // when the title presented it; zero for none
+        Clock::time_point steady{};  // the same on the steady clock: a console period after the last, eased toward at
         bool open = false;
         bool cut = false;  // the camera cut or turned too far to blend: drawn as it is until the next (Match)
         std::vector<Mat4> mats;      // each draw's matrix (Matrices): a program's, the fixed function's three as one
@@ -812,6 +813,7 @@ private:
                 cost_shows_ = 0;
             }
         }
+        SteadyClock(rec_);
         older_ = std::move(before_);
         before_ = std::move(shown_.draws);
         bool first = shown_.at == Clock::time_point{};
@@ -2418,6 +2420,24 @@ private:
         for (uint32_t k = 0; k < p.rows_n; k++) s.vsc[rows[k].row] = saved_[4 + k];
     }
 
+    // The steady clock: each title frame a console period after the last, eased an eighth of the way toward when it
+    // really came, so the jitter of its arrival (a millisecond or two, the render thread's time to take the frame in)
+    // does not reach the in-between frames' t. A frame more than a period off (a stall, a load, the first) sets the
+    // clock to its arrival.
+    void SteadyClock(Frame& f) {
+        using namespace std::chrono;
+        uint32_t console = app::ConsoleRefresh();
+        auto period = nanoseconds(1000000000ull / (console ? console : 60));
+        if (steady_at_ == Clock::time_point{}) {
+            steady_at_ = f.at;
+        } else {
+            auto expected = steady_at_ + period;
+            auto off = f.at - expected;
+            steady_at_ = (off > period || off < -period) ? f.at : expected + off / 8;
+        }
+        f.steady = steady_at_;
+    }
+
     // the newest whole frame drawn again where the display is between it and the frame before, and shown
     void Show() {
         using namespace std::chrono;
@@ -2427,6 +2447,8 @@ private:
         // holding them to what the display and the GPU take
         auto period = cap == app::kFpsCapRefresh ? refresh : cap ? nanoseconds(1000000000ull / cap) : nanoseconds(0);
         auto now = Clock::now();
+        // the show this is: its slot on the schedule, unless that is more than a period gone
+        auto slot = now - next_show_ > period ? now : next_show_;
         next_show_ = std::max(next_show_ + period, now);
         // a refresh without a new frame, rather than a backlog the title's frames wait behind
         if (inner_->ShowBehind()) {
@@ -2444,7 +2466,12 @@ private:
             return;
         }
         skip_streak_ = 0;
-        float t = std::clamp(duration<float>(now - shown_.at).count() * float(console), 0.0f, 1.0f);
+        bool steady = app::Get().steady_interpolation && shown_.steady != Clock::time_point{};
+        // steady: sampled a little after the slot. A title frame can come in between a show's slot and the show; at the
+        // slot itself that show would come before the frame's time, its t held at 0 and the next step doubled.
+        float t = std::clamp(
+            duration<float>(steady ? slot + kSteadyLead - shown_.steady : now - shown_.at).count() * float(console), 0.0f,
+            1.0f);
         ShowAt(t);
         double ms = duration<double, std::milli>(Clock::now() - now).count();
         if (trace::Recording()) {
@@ -3191,6 +3218,8 @@ private:
     size_t leave_row_ = 0, leave_at_ = 0;  // the camera's matrix row; shown_'s draw they are drawn before
     State replay_, leave_state_;
     Clock::time_point next_show_{};
+    Clock::time_point steady_at_{};  // SteadyClock's
+    static constexpr auto kSteadyLead = std::chrono::microseconds(3000);
     trace::Pace pace_;  // the last recorded
     // unlimited in-between frames: how soon a show the GPU is behind for is tried again
     static constexpr std::chrono::microseconds kBehindRetry{500};

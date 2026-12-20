@@ -70,6 +70,10 @@ struct Settings {
     // the frames drawn between: 0 unlimited (above the refresh only without vsync), kFpsCapRefresh the monitor's
     // refresh rate, else frames a second
     uint32_t interp_fps_cap = kFpsCapRefresh;
+    // where the in-between frames' t comes from: false, the newest title frame's arrival and the moment each is drawn;
+    // true, a steady clock - a title frame every console period, eased toward the arrivals, sampled at each show's
+    // scheduled time - so each show moves the picture by the same amount (XBE_INTERP_CLOCK=steady|arrival overrides)
+    bool steady_interpolation = false;
     uint32_t aniso = 0;              // 0 as the game asks
     uint32_t msaa = 0;               // 0 none, 1 2 3 MSAA 2x 4x 8x on the scene
     bool smaa = false;               // SMAA 1x on the finished frame

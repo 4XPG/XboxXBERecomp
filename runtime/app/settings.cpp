@@ -73,6 +73,8 @@ void Load() {
     s.vsync = t["vsync"].value_or(s.vsync);
     s.frame_interpolation = t["frame_interpolation"].value_or(s.frame_interpolation);
     s.interp_fps_cap = t["interp_fps_cap"].value_or(s.interp_fps_cap);
+    s.steady_interpolation = t["steady_interpolation"].value_or(s.steady_interpolation);
+    if (const char* v = std::getenv("XBE_INTERP_CLOCK")) s.steady_interpolation = std::string(v) == "steady";
     s.aniso = t["anisotropic_filtering"].value_or(s.aniso);
     std::string msaa = t["msaa"].value_or(std::string(kMsaa[std::min(s.msaa, 3u)]));
     for (uint32_t i = 0; i < kMsaaCount; i++)
@@ -142,6 +144,7 @@ toml::table Table() {
                   {"vsync", s.vsync},
                   {"frame_interpolation", s.frame_interpolation},
                   {"interp_fps_cap", int64_t(s.interp_fps_cap)},
+                  {"steady_interpolation", s.steady_interpolation},
                   {"anisotropic_filtering", int64_t(s.aniso)},
                   {"msaa", kMsaa[std::min(s.msaa, 3u)]},
                   {"smaa", s.smaa},
