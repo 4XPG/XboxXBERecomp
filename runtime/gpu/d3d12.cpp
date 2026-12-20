@@ -221,6 +221,7 @@ public:
     void Present(const Surface& front) override;
     void EndFrame(const Surface& front) override;
     void SetReplay(bool on) override;
+    void SetReplayExtra(bool on) override { replay_extra_ = on; }
     void ShowReplay(const Surface& front) override;
     bool ShowBehind() override { return fence_->GetCompletedValue() < show_fence_[shows_ % 2]; }
     void WaitGpuFrame(uint64_t n) override;
@@ -575,6 +576,7 @@ private:
     // frame interpolation: replayed frames draw to targets of their own, keyed with kReplayKey; the capture is set
     // aside meanwhile
     bool replay_ = false;
+    bool replay_extra_ = false;  // SetReplayExtra's: no kept geometry, the replay's draws not counted
     CaptureLog replay_cap_;
     uint64_t replay_pass_ = 0;
     bool replay_partial_ = false;  // the replay left out a copy the CPU made: its front buffer is not the frame
@@ -2740,7 +2742,7 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         Draw(SpriteStageZero(s), prim, start, count, indices);
         return;
     }
-    draw_at_ = replay_ ? replay_draws_++ : live_draws_++;
+    draw_at_ = replay_ ? (replay_extra_ ? ~0u : replay_draws_++) : live_draws_++;
     PerfScope perf_draw{g_perf.draw};
     g_perf.draws++;
     if (cap_.file) CapStep(s.rt);

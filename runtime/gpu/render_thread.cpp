@@ -598,7 +598,8 @@ private:
                 } else {
                     // switched off: what was kept is stale by the time it is switched on again
                     if (shown_.at != Clock::time_point{} || rec_.open) {
-                        rec_ = shown_ = Frame{};
+                        rec_ = shown_ = held_ = Frame{};
+                        leavers_.clear();
                         before_.clear();
                         older_.clear();
                     }
@@ -760,6 +761,7 @@ private:
         older_ = std::move(before_);
         before_ = std::move(shown_.draws);
         bool first = shown_.at == Clock::time_point{};
+        held_ = std::move(shown_);
         shown_ = std::move(rec_);
         rec_ = Frame{};
         if (first) next_show_ = Clock::now();
@@ -793,10 +795,11 @@ private:
         Round(&DrawRec::key, taken);
         Round(&DrawRec::loose, taken);
         bool gone = MostlyGone(taken);
-        StayPut();
+        StayPut(taken);
         Arrivals();
         CutTogether();
         if (gone) rec_.cut = true;
+        Leavers(taken);
     }
 
     // Most of the frame before has left the view: drawn by none of this frame's draws, it cannot be drawn between
@@ -995,7 +998,7 @@ private:
     // The frame's camera move is FitFrame's, else the one Pair's groups carried the most draws by: FitFrame weighs
     // groups of up to 256 pairings, and in the city a frame can have none that small (2026-12-20, frames 1101 and
     // 1104 of the user's trace 20261219_001745_ring).
-    void StayPut() {
+    void StayPut(std::vector<char>& taken) {
         const bool own = frame_fit_;
         if (!own && !pair_best_) return;
         const Mat4& move = own ? frame_move_ : pair_move_;
@@ -1003,17 +1006,22 @@ private:
         const size_t row = own ? frame_row_ : pair_row_;
         placed_.assign(rec_.draws.size(), 0);
         for (const Arrival& a : arrivals_) placed_[size_t(a.t)] = 1;
+        // One its group's fit placed (Pair) and a later round paired, with a draw it jumps from, goes back to its
+        // place: Arrivals passes over a draw paired, and it was drawn as the new frame has it, a hole in the ground
+        // beside it (frame 1149 of 20261219_001745_ring).
         for (size_t i = 0; i < rec_.draws.size(); i++) {
             DrawRec& d = rec_.draws[i];
-            if (d.carried || !d.pos || placed_[i] || MatrixRow(d) != row) continue;
+            const bool placed = placed_[i];
+            if (d.carried || !d.pos || (!placed && MatrixRow(d) != row)) continue;
             if (d.match >= 0) {
                 const DrawRec& from = shown_.draws[size_t(d.match)];
                 const DrawRec* older =
                     from.match >= 0 && size_t(from.match) < before_.size() ? &before_[size_t(from.match)] : nullptr;
                 if (!Cuts(d, from, older)) continue;
+                taken[size_t(d.match)] = 0;  // continued by none: it leaves (Leavers)
                 d.match = -1;
             }
-            arrivals_.push_back({int32_t(i), row, move, right});
+            if (!placed) arrivals_.push_back({int32_t(i), row, move, right});
         }
     }
 
@@ -1037,6 +1045,94 @@ private:
             d.carried = true;
             shown_.draws.push_back(copy);
         }
+    }
+
+    // Pieces of ground leave the view: the frame before drew them and the new frame does not, and an in-between
+    // frame, its camera between the two, still shows part of where they were. Nothing drew there, and the clear
+    // colour showed in a corner on a fast turn (2026-12-20, frames 1103 and 1104 of the user's trace
+    // 20261219_001745_ring, a fifth of the frame before's primitives gone). The sea under the city, drawn again each
+    // frame to fit the view and moved back as a piece that stays put (StayPut), covered only the new frame's view, and
+    // the in-between one reached past it on the old side (frame 1149, and frame 1657 of 20261219_001234_ring). Each
+    // such draw of the frame before, on the camera's matrix row, is drawn again in the in-between frames, moved on by
+    // the camera's move as a piece that stays put: from where the frame before had it to where the new frame's camera
+    // sees that place (ShowLeavers).
+    void Leavers(const std::vector<char>& taken) {
+        leavers_.clear();
+        const bool own = frame_fit_;
+        if (rec_.cut || (!own && !pair_best_)) return;
+        for (const DrawRec& d : rec_.draws)
+            if (d.carried && d.pos && d.cut == 1) return;  // the ground drawn as the new frame has it
+        const Mat4& move = own ? frame_move_ : pair_move_;
+        const bool right = own ? frame_right_ : pair_right_;
+        leave_row_ = own ? frame_row_ : pair_row_;
+        // paired or not: the ground's pieces share the camera's matrix and its keys, and the camera's move pairs one
+        // that left with one that came, its mesh another. The one it went on in has its matrix moved on by the
+        // camera's move; an aircraft's parts, their meshes new each frame, went on by the aircraft's own.
+        meshes_.clear();
+        taker_.assign(taken.size(), -1);
+        for (size_t j = 0; j < rec_.draws.size(); j++) {
+            const DrawRec& d = rec_.draws[j];
+            meshes_.insert(d.ident);
+            if (d.match >= 0 && size_t(d.match) < taken.size()) taker_[size_t(d.match)] = int32_t(j);
+        }
+        for (size_t i = 0; i < taken.size(); i++) {
+            const DrawRec& a = shown_.draws[i];
+            if (!a.pos || MatrixRow(a) != leave_row_) continue;
+            Mat4 m = Load(a, leave_row_);
+            Mat4 fwd = right ? Mul(m, move) : Mul(move, m);
+            if (taken[i] && (taker_[i] < 0 || meshes_.count(a.ident) ||
+                             !Near(Load(rec_.draws[size_t(taker_[i])], leave_row_), fwd)))
+                continue;
+            leavers_.push_back({i, fwd});
+        }
+        // drawn just before the new frame's first draw on that row, into the targets it draws to
+        leave_at_ = kNoRow;
+        for (size_t i = 0; i < rec_.draws.size() && leave_at_ == kNoRow; i++)
+            if (rec_.draws[i].pos && MatrixRow(rec_.draws[i]) == leave_row_) leave_at_ = i;
+        if (leave_at_ == kNoRow) leavers_.clear();
+    }
+
+    // the frame before's draws that left (Leavers), at t between where it had them (0) and the camera's move on (1),
+    // into the targets the new frame's state at has
+    void ShowLeavers(const State& at, float t) {
+        State& h = leave_state_;
+        h = held_.start;
+        size_t di = 0, li = 0;
+        inner_->SetReplayExtra(true);
+        for (const Cmd& c : held_.cmds) {
+            if (li == leavers_.size()) break;
+            const uint8_t* data = held_.bytes.data() + c.data;
+            if (c.op == Op::State) {
+                Apply(h, data, c.size);
+                if (c.vs >= 0) h.vs = held_.vs[size_t(c.vs)];
+                if (c.ps >= 0) h.ps = held_.ps[size_t(c.ps)];
+                continue;
+            }
+            if (c.op != Op::Draw || di++ != leavers_[li].i) continue;
+            const Leaver& l = leavers_[li++];
+            const Surface rt = h.rt, zs = h.zs;
+            const Viewport vp = h.viewport;
+            const uint32_t sc = h.scissor_count;
+            const auto scissors = h.scissors;
+            const float ox = h.ss_offset_x, oy = h.ss_offset_y, zscale = h.zscale;
+            const uint32_t count = h.simple[kMCountEnable >> 2];
+            std::array<std::array<float, 4>, 4> rows;
+            for (size_t r = 0; r < 4; r++) rows[r] = h.vsc[leave_row_ + r];
+            h.rt = at.rt, h.zs = at.zs, h.viewport = at.viewport;
+            h.scissor_count = at.scissor_count, h.scissors = at.scissors;
+            h.ss_offset_x = at.ss_offset_x, h.ss_offset_y = at.ss_offset_y, h.zscale = at.zscale;
+            h.simple[kMCountEnable >> 2] = 0;
+            for (size_t i = 0; i < 16; i++) {
+                float& v = h.vsc[leave_row_ + i / 4][i % 4];
+                v += (float(l.fwd[i]) - v) * t;
+            }
+            inner_->Draw(h, c.a, c.b, c.c, c.d ? data : nullptr);
+            h.rt = rt, h.zs = zs, h.viewport = vp, h.scissor_count = sc, h.scissors = scissors;
+            h.ss_offset_x = ox, h.ss_offset_y = oy, h.zscale = zscale;
+            h.simple[kMCountEnable >> 2] = count;
+            for (size_t r = 0; r < 4; r++) h.vsc[leave_row_ + r] = rows[r];
+        }
+        inner_->SetReplayExtra(false);
     }
 
     // A draw's position rows jumped from the frame before (Blend's test for a cut): older is the draw from continued
@@ -1116,6 +1212,16 @@ private:
         for (size_t i = 0; i < 16; i++) m[i] = d.vsc[r + i / 4][i % 4];
         return m;
     }
+    // b is a within kFit of its largest element
+    static bool Near(const Mat4& a, const Mat4& b) {
+        double big = 0, off = 0;
+        for (size_t i = 0; i < 16; i++) {
+            big = std::max(big, std::abs(b[i]));
+            off = std::max(off, std::abs(a[i] - b[i]));
+        }
+        return off <= kFit * big;
+    }
+
     static Mat4 Mul(const Mat4& a, const Mat4& b) {
         Mat4 m{};
         for (int i = 0; i < 4; i++)
@@ -1445,6 +1551,7 @@ private:
                     if (c.ps >= 0) s.ps = shown_.ps[size_t(c.ps)];
                     break;
                 case Op::Draw: {
+                    if (di == leave_at_ && !leavers_.empty() && t < 1.0f && !shown_.cut) ShowLeavers(s, t);
                     const DrawRec& d = shown_.draws[di++];
                     s.simple[kMCountEnable >> 2] = 0;
                     const uint8_t* indices = c.d ? data : nullptr;
@@ -1651,7 +1758,8 @@ private:
         if (what & 1) {
             LOGR("reset (F5): interpolation state, %zu draws shown, %zu before, %zu targets drawn, %zu key groups",
                  shown_.draws.size(), before_.size(), drawn_.size(), groups_.size());
-            rec_ = shown_ = Frame{};
+            rec_ = shown_ = held_ = Frame{};
+            leavers_.clear();
             before_.clear();
             older_.clear();
             drawn_.clear();
@@ -1668,7 +1776,8 @@ private:
         if (!ring) {
             // nothing kept from before: playback starts from the same nothing
             inner_->TraceReset();
-            rec_ = shown_ = Frame{};
+            rec_ = shown_ = held_ = Frame{};
+            leavers_.clear();
             before_.clear();
             older_.clear();
             drawn_.clear();
@@ -2092,7 +2201,16 @@ private:
     Frame rec_, shown_;            // the title's frame being run; the newest whole one, which replays draw
     std::vector<DrawRec> before_;  // the frame before shown_'s draws, what they move from
     std::vector<DrawRec> older_;   // the frame before before_'s, what they moved from: how they were moving
-    State replay_;
+    Frame held_;                   // the frame before shown_, its commands for Leavers (its draws are before_)
+    struct Leaver {
+        size_t i;  // held_'s draw
+        Mat4 fwd;  // its matrix row moved on by the camera's move
+    };
+    std::vector<Leaver> leavers_;
+    std::unordered_set<uint64_t> meshes_;  // Leavers': the new frame's draws by ident
+    std::vector<int32_t> taker_;           // Leavers': the new frame's draw each of the frame before's went on in
+    size_t leave_row_ = 0, leave_at_ = 0;  // the camera's matrix row; shown_'s draw they are drawn before
+    State replay_, leave_state_;
     Clock::time_point next_show_{};
     trace::Pace pace_;  // the last recorded
     // unlimited in-between frames: how soon a show the GPU is behind for is tried again

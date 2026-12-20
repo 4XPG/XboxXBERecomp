@@ -36,6 +36,9 @@ public:
     // replay's own, count no pixels and leave guest memory alone; ShowReplay shows the replay's front buffer.
     virtual void EndFrame(const Surface& front) { Present(front); }
     virtual void SetReplay(bool) {}
+    // draws of the frame before drawn into a replay (the render thread's Leavers): not the replayed frame's own, they
+    // take their geometry from guest memory and leave the replay's count of its draws alone
+    virtual void SetReplayExtra(bool) {}
     // the renderer can draw and show the in-between frames at all (D3D12): without it the title's frames just present
     virtual bool Interpolates() const { return false; }
     virtual void ShowReplay(const Surface&) {}
