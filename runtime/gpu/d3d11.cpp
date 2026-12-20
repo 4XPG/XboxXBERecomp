@@ -34,7 +34,9 @@
 #include "core/log.h"
 #include "gpu/backend_common.h"
 #include "gpu/ext.h"  // Extension, g_extension: the Sample hook in BindTexture
+#include "gpu/replay.h"
 #include "gpu/texturedumper.h"
+#include "gpu/trace.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
 
@@ -47,7 +49,8 @@ namespace {
 constexpr UINT kSwapBuffers = 3;
 constexpr int kLateCopies = 3;           // copies in flight per surface locked without a wait
 constexpr uint64_t kStaleFrames = 8;     // frames a target may go unused and still be read back
-constexpr UINT kRingBytes = 64u << 20;   // vertices and indices between wraps
+constexpr UINT kRingBytes = 64u << 20;   // vertices and indices in a ring
+constexpr uint32_t kRings = 2;           // rings written in turn
 constexpr size_t kStateObjectsMax = 4000;  // Direct3D 11 keeps at most 4096 of each kind
 constexpr UINT kPassConstantBytes = 256;
 constexpr uint32_t kQueries = 8192;  // occlusion queries in flight, several frames of counted draws
@@ -242,6 +245,20 @@ public:
     void Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects, uint32_t dst_points,
               float src_kx, float src_ky) override;
     void Present(const Surface& front) override;
+    void EndFrame(const Surface& front) override;
+    void SetReplay(bool on) override;
+    void SetReplayExtra(bool on) override { replay_.extra = on; }
+    bool Interpolates() const override { return true; }
+    void SetInterpolation(bool on) override { replay_.interp = on; }
+    void ShowReplay(const Surface& front) override;
+    bool ShowBehind() override;
+    void LogInterpStats(const char* why) override { replay_.Log("d3d11", why); }
+    void TraceReset() override;
+    void TraceCounters(uint64_t* c, bool set) override;
+    void SetFrameSink(FrameSink* sink) override { sink_ = sink; }
+    void DrainFrames() override {}  // CopyShown waits for each
+    uint64_t FramesShown() const override { return frames_shown_; }
+    float LastSwapMs() const override { return last_swap_ms_; }
     void Sync(uint32_t data, uint32_t size) override;
     void SyncLate(uint32_t data) override;
     bool DeliverLate(uint32_t data) override;
@@ -310,7 +327,20 @@ private:
     void SetViewportScissor(const State& s, uint32_t gw, bool pretransformed = false);
     void CaptureTextures(const State& s, const DrawTextures& stages);
     void DrawGeometry(const Assembled& a);
-    UINT Stream(const void* p, UINT size, UINT align, ComPtr<ID3D11Buffer>& buf);
+    // bytes a draw uploaded: where in which ring, and the ring's turn then
+    struct Span {
+        uint32_t ring = ~0u;  // none: a buffer of its own
+        uint64_t turn = 0;
+        UINT at = 0, bytes = 0, stride = 0;
+    };
+    UINT Stream(const void* p, UINT size, UINT align, ComPtr<ID3D11Buffer>& buf, Span& span);
+    // frame interpolation (replay.h): a title frame's draw as uploaded, for its replays
+    struct KeptDraw {
+        bool valid = false;
+        uint32_t buffers = 0;
+        Span vb[16], ib;
+    };
+    const KeptDraw* Kept(const Assembled& a) const;
 
     // visibility tests
     uint32_t BeginCountedDraw(const State& s);
@@ -341,6 +371,9 @@ private:
     void CopyByRegion(const Target& src_t, Target& dst_t, const CopyList& l);
 
     // Present, in call order, each callee right after its caller
+    void PresentFrame(const Surface& front, bool show);  // show false: the frame ends unshown, its replays show it
+    void Snapshot(Target& to, const Target& t);
+    void CopyShown();
     void FinishCapture(const Surface& front);
     void ResizeSwap();
     void UploadGammaRamp();
@@ -400,8 +433,11 @@ private:
     uint32_t bb_w_ = 0;
     uint32_t bb_h_ = 0;
 
-    // vertices and indices in one ring, constants per draw
-    ComPtr<ID3D11Buffer> ring_;
+    // vertices and indices in rings written in turn, constants per draw. A full ring gives way to the next, which
+    // is discarded then: what a title frame uploaded is still there for its replays
+    ComPtr<ID3D11Buffer> ring_[kRings];
+    uint64_t ring_turn_[kRings] = {};  // times discarded
+    uint32_t ring_at_ = kRings - 1;
     UINT ring_pos_ = kRingBytes;  // the first write discards
     ComPtr<ID3D11Buffer> vsc_cb_;
     ComPtr<ID3D11Buffer> dc_cb_;
@@ -497,6 +533,14 @@ private:
 
     Assembled asm_;  // kept between draws for its buffers
     uint64_t presents_ = 0;
+
+    Replay<Target, KeptDraw> replay_;  // frame interpolation
+    ComPtr<ID3D11Query> show_done_[2];  // an event after each of the last two replays shown: ShowBehind's
+    uint64_t shows_ = 0;
+    FrameSink* sink_ = nullptr;
+    std::vector<uint8_t> shown_px_;
+    uint64_t frames_shown_ = 0;  // DrawFrame's count: the sink's index
+    float last_swap_ms_ = 0;
     double fps_ = 0;
     std::chrono::steady_clock::time_point fps_t_ = std::chrono::steady_clock::now();
     uint64_t fps_n_ = 0;
@@ -611,7 +655,7 @@ void D3D11Backend::CreateBuffers() {
     bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     bd.ByteWidth = kRingBytes;
     bd.BindFlags = D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER;
-    dev_->CreateBuffer(&bd, nullptr, &ring_);
+    for (auto& ring : ring_) dev_->CreateBuffer(&bd, nullptr, &ring);
     bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     bd.ByteWidth = UINT(sizeof(State::vsc));
     dev_->CreateBuffer(&bd, nullptr, &vsc_cb_);
@@ -775,7 +819,7 @@ void D3D11Backend::Blit(ID3D11ShaderResourceView* src, const float uvrect[4], co
 
 // a smaller depth surface laid on the depth buffer's memory is a target of its own
 uint64_t D3D11Backend::SizedTargetKey(uint32_t data, bool depth, uint32_t gw, uint32_t gh) const {
-    uint64_t key = TargetMapKey(data, depth);
+    uint64_t key = TargetMapKey(data, depth) | replay_.Key();
     bool small_depth = depth && (gw != guest_w_ || gh != guest_h_);
     if (!small_depth) return key;
     return key | uint64_t(gw) << kKeyWidthShift | uint64_t(gh) << kKeyHeightShift;
@@ -804,7 +848,10 @@ Target* D3D11Backend::EnsureTarget(const Surface& s, bool depth) {
     uint64_t key = SizedTargetKey(data, depth, gw, gh);
     UpdateTargetUsed(data);
     auto it = targets_.find(key);
-    if (it != targets_.end() && it->second.gw == gw && it->second.gh == gh) return &it->second;
+    if (it != targets_.end() && it->second.gw == gw && it->second.gh == gh) {
+        replay_.Bound(it->second);
+        return &it->second;
+    }
     if (it != targets_.end()) {
         if (bound_rt_ == &it->second || bound_ds_ == &it->second) bound_rt_ = bound_ds_ = nullptr;
         targets_.erase(it);
@@ -819,6 +866,7 @@ Target* D3D11Backend::EnsureTarget(const Surface& s, bool depth) {
     t.bytes = depth ? gw * gh * 4 : GuestPitch(gw) * gh;
     t.epoch = DirtyEpoch(data);
     t.sig = MemSig(data, t.bytes);
+    replay_.Bound(t);
     auto& ref = targets_[key] = std::move(t);
     return &ref;
 }
@@ -952,6 +1000,7 @@ bool D3D11Backend::DepthCopy(const State& s) {
     ctx_->OMSetDepthStencilState(depth_copy_.Get(), 0);
     ctx_->Draw(3, 0);
     dst.drawn = true;
+    replay_.Drew(dst);
     return true;
 }
 
@@ -963,8 +1012,12 @@ bool D3D11Backend::BindTargets(const State& s) {
     if (rt) {
         if (LatchTargetWrite(write_latch_, *rt)) UploadTarget(*rt, s.rt);
         rt->drawn = true;
+        replay_.Drew(*rt);
     }
-    if (ds) ds->drawn = true;
+    if (ds) {
+        ds->drawn = true;
+        replay_.Drew(*ds);
+    }
     if (rt != bound_rt_ || ds != bound_ds_) {
         ID3D11RenderTargetView* rtv = rt ? rt->rtv.Get() : nullptr;
         ctx_->OMSetRenderTargets(rt ? 1 : 0, rt ? &rtv : nullptr, ds ? ds->dsv.Get() : nullptr);
@@ -1015,10 +1068,12 @@ ID3D11ShaderResourceView* D3D11Backend::BindTexture(const State& s, int stage, D
     uint64_t alt = 0;
     bool box = true;
     if (ext_) ext_->Sample(d.data, fi.depth, stage, alt, stages.k[stage], box);
-    auto tit = targets_.find(SizedTargetKey(d.data, fi.depth, d.width, d.height) | alt);
-    if (tit != targets_.end() && !d.cube && d.depth == 1 && !fi.compressed) {
-        return BindTargetTexture(s, stage, d, tit->second, box, stages);
-    }
+    uint64_t key = SizedTargetKey(d.data, fi.depth, d.width, d.height) | alt;
+    auto tit = targets_.find(key);
+    bool as_target = !d.cube && d.depth == 1 && !fi.compressed;
+    Target* hit = replay_.Sampled(targets_, key, tit != targets_.end() ? &tit->second : nullptr, as_target,
+                                  [this](Target& to, const Target& from) { Snapshot(to, from); });
+    if (hit && as_target) return BindTargetTexture(s, stage, d, *hit, box, stages);
     return BindGuestTexture(s, stage, d, fi, stages);
 }
 
@@ -1463,8 +1518,9 @@ void D3D11Backend::SetViewportScissor(const State& s, uint32_t gw, bool pretrans
 }
 
 // size bytes of p into the ring at the returned offset, or into a buffer of their own when they don't fit it
-UINT D3D11Backend::Stream(const void* p, UINT size, UINT align, ComPtr<ID3D11Buffer>& buf) {
+UINT D3D11Backend::Stream(const void* p, UINT size, UINT align, ComPtr<ID3D11Buffer>& buf, Span& span) {
     g_perf.upload += size;
+    span = Span{};
     if (size > kRingBytes) {
         g_perf.overflow++;
         D3D11_BUFFER_DESC bd{size, D3D11_USAGE_IMMUTABLE, D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER, 0, 0, 0};
@@ -1477,14 +1533,35 @@ UINT D3D11Backend::Stream(const void* p, UINT size, UINT align, ComPtr<ID3D11Buf
     if (at + size > kRingBytes) {
         at = 0;
         mode = D3D11_MAP_WRITE_DISCARD;
+        ring_at_ = (ring_at_ + 1) % kRings;
+        ring_turn_[ring_at_]++;
     }
+    ID3D11Buffer* ring = ring_[ring_at_].Get();
     D3D11_MAPPED_SUBRESOURCE m;
-    if (FAILED(ctx_->Map(ring_.Get(), 0, mode, 0, &m))) return 0;
+    if (FAILED(ctx_->Map(ring, 0, mode, 0, &m))) return 0;
     std::memcpy(static_cast<uint8_t*>(m.pData) + at, p, size);
-    ctx_->Unmap(ring_.Get(), 0);
+    ctx_->Unmap(ring, 0);
     ring_pos_ = at + size;
-    buf = ring_;
+    buf = ring;
+    span = {ring_at_, ring_turn_[ring_at_], at, size, 0};
     return at;
+}
+
+// the replayed draw's geometry as its title frame uploaded it, when its rings have not come round since and it is
+// laid out alike
+const D3D11Backend::KeptDraw* D3D11Backend::Kept(const Assembled& a) const {
+    const KeptDraw* k = replay_.Kept();
+    if (!k || !k->valid || k->buffers != a.buffer_count) return nullptr;
+    for (uint32_t i = 0; i < a.buffer_count; i++) {
+        const Span& v = k->vb[i];
+        if (ring_turn_[v.ring] != v.turn || v.bytes != a.buffers[i].bytes || v.stride != a.buffers[i].stride) {
+            return nullptr;
+        }
+    }
+    UINT ibytes = a.index_count * (a.index16 ? 2 : 4);
+    if (k->ib.bytes != ibytes) return nullptr;
+    if (ibytes && (ring_turn_[k->ib.ring] != k->ib.turn || k->ib.stride != (a.index16 ? 2u : 4u))) return nullptr;
+    return k;
 }
 
 void D3D11Backend::DrawGeometry(const Assembled& a) {
@@ -1492,23 +1569,44 @@ void D3D11Backend::DrawGeometry(const Assembled& a) {
     ID3D11Buffer* raw[16];
     UINT strides[16];
     UINT offsets[16];
+    // a replay draws what its title frame uploaded; a title frame's upload is noted for its replays
+    const KeptDraw* k = Kept(a);
+    replay_.Count(k != nullptr);
+    KeptDraw now;
+    now.valid = true;
+    now.buffers = a.buffer_count;
     for (uint32_t i = 0; i < a.buffer_count; i++) {
         const VertexBuffer& b = a.buffers[i];
-        offsets[i] = Stream(b.src, b.bytes, 16, bufs[i]);
-        raw[i] = bufs[i].Get();
+        if (k) {
+            offsets[i] = k->vb[i].at;
+            raw[i] = ring_[k->vb[i].ring].Get();
+        } else {
+            offsets[i] = Stream(b.src, b.bytes, 16, bufs[i], now.vb[i]);
+            raw[i] = bufs[i].Get();
+            now.vb[i].stride = b.stride;
+            now.valid = now.valid && now.vb[i].ring != ~0u;
+        }
         strides[i] = b.stride;
     }
     ctx_->IASetVertexBuffers(0, a.buffer_count, raw, strides, offsets);
     ctx_->IASetPrimitiveTopology(PrimitiveTopology(a));
-    if (!a.index_count) {
-        ctx_->Draw(a.draw_count, 0);
-        return;
+    if (a.index_count) {
+        DXGI_FORMAT fmt = a.index16 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT;
+        if (k) {
+            ctx_->IASetIndexBuffer(ring_[k->ib.ring].Get(), fmt, k->ib.at);
+        } else {
+            ComPtr<ID3D11Buffer> ib;
+            UINT at = Stream(a.index_src, a.index_count * (a.index16 ? 2 : 4), 4, ib, now.ib);
+            now.ib.stride = a.index16 ? 2 : 4;
+            now.valid = now.valid && now.ib.ring != ~0u;
+            ctx_->IASetIndexBuffer(ib.Get(), fmt, at);
+        }
     }
-    ComPtr<ID3D11Buffer> ib;
-    UINT ibytes = a.index_count * (a.index16 ? 2 : 4);
-    UINT at = Stream(a.index_src, ibytes, 4, ib);
-    ctx_->IASetIndexBuffer(ib.Get(), a.index16 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT, at);
-    ctx_->DrawIndexed(a.index_count, 0, a.base_vertex);
+    if (!k) {
+        if (KeptDraw* keep = replay_.Keep()) *keep = now;
+    }
+    if (a.index_count) ctx_->DrawIndexed(a.index_count, 0, a.base_vertex);
+    else ctx_->Draw(a.draw_count, 0);
 }
 
 void D3D11Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) {
@@ -1516,6 +1614,7 @@ void D3D11Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         Draw(SpriteStageZero(s), prim, start, count, indices);
         return;
     }
+    replay_.NextDraw();
     PerfScope perf_draw{g_perf.draw};
     g_perf.draws++;
     if (cap_.file) CapStep(s.rt);
@@ -1607,7 +1706,7 @@ void D3D11Backend::CaptureTextures(const State& s, const DrawTextures& stages) {
 
 // a draw while the title counts visible pixels gets an occlusion query of its own, kNoQuery otherwise
 uint32_t D3D11Backend::BeginCountedDraw(const State& s) {
-    if (!s.simple[kMCountEnable >> 2]) return kNoQuery;
+    if (replay_.on || !s.simple[kMCountEnable >> 2]) return kNoQuery;
     uint32_t query = query_next_++ % kQueries;
     ComPtr<ID3D11Query>& q = queries_[query];
     D3D11_QUERY_DESC qd{D3D11_QUERY_OCCLUSION, 0};
@@ -1707,6 +1806,7 @@ void D3D11Backend::ClearTarget(Target& t, const State& s, const ClearArgs& c, st
         ctx_->ClearRenderTargetView(t.rtv.Get(), col);
     }
     t.drawn = true;
+    replay_.Drew(t);
 }
 
 constexpr uint64_t kRectClearKey = 0xC1EA;
@@ -1784,6 +1884,7 @@ void D3D11Backend::CopyByDraw(const Target& src_t, Target& dst_t, const CopyList
         Blit(src_t.srv.Get(), uv, {.alpha = true, .taps = taps, .mul = 1 / dst_t.range, .rtv = dst_t.fmt});
     }
     dst_t.drawn = true;
+    replay_.Drew(dst_t);
     bound_rt_ = bound_ds_ = nullptr;
 }
 
@@ -1816,6 +1917,7 @@ void D3D11Backend::CopyByRegion(const Target& src_t, Target& dst_t, const CopyLi
         ctx_->CopySubresourceRegion(dst_t.res.Get(), 0, dx, dy, 0, src_t.res.Get(), 0, &b);
     }
     dst_t.drawn = true;
+    replay_.Drew(dst_t);
     bound_rt_ = bound_ds_ = nullptr;
 }
 
@@ -1828,6 +1930,7 @@ void D3D11Backend::Copy(const Surface& src, const Surface& dst, uint32_t count, 
         if (src_t) from = src_t->drawn ? "target" : "idle target";
         fprintf(cap_.file, "%04u copy %08X %s to %08X\n", cap_.i++, src.data, from, dst.data);
     }
+    if (replay_.SkipsCopy(!src_t || !src_t->drawn)) return;
     // pixels the CPU made: the copy happens in memory, textures and targets pick it up from there
     if (!src_t || !src_t->drawn) {
         if (!CopySurfaceMemory(src, dst, count, src_rects, dst_points)) {
@@ -2050,8 +2153,77 @@ void D3D11Backend::DrawFrame(Target* t) {
     ctx_->OMSetRenderTargets(1, &bb, nullptr);
     bound_rt_ = bound_ds_ = nullptr;
     if (t) BlitFrame(*t);
-    RenderUi();
+    if (sink_) CopyShown();
+    if (!trace::g_play) RenderUi();
     constants_held_ = false;
+    frames_shown_++;
+}
+
+// the back buffer as BlitFrame left it, to the sink; waits for the GPU
+void D3D11Backend::CopyShown() {
+    ComPtr<ID3D11Texture2D> bb;
+    if (FAILED(swap_->GetBuffer(0, IID_PPV_ARGS(&bb))) || !ReadBack(bb.Get(), bb_w_, bb_h_, shown_px_)) return;
+    sink_->Shown(frames_shown_, shown_px_.data(), bb_w_, bb_h_, bb_w_ * 4);
+}
+
+void D3D11Backend::SetReplay(bool on) {
+    if (on == replay_.on) return;
+    if (on) replay_.Begin(cap_);
+    else replay_.End(cap_);
+    bound_rt_ = bound_ds_ = nullptr;
+}
+
+// the replayed frame between the title's
+void D3D11Backend::ShowReplay(const Surface& front) {
+    PerfScope perf_present{g_perf.present};
+    replay_.shows++;
+    ResizeSwap();
+    // the replay's front buffer when it drew the whole frame, else the title's frame as it ended
+    Target* t = FindTarget(front, false);
+    if (!replay_.Whole(t)) t = replay_.held.res ? &replay_.held : nullptr;
+    if (ramp_dirty_) UploadGammaRamp();
+    DrawFrame(t);
+    D3D11_QUERY_DESC qd{D3D11_QUERY_EVENT, 0};
+    ComPtr<ID3D11Query>& done = show_done_[shows_++ % 2];
+    if (done || SUCCEEDED(dev_->CreateQuery(&qd, &done))) ctx_->End(done.Get());
+    bool vsync = app::Get().vsync;
+    auto perf_swap = PerfClock::now();
+    swap_->Present(vsync ? 1 : 0, !vsync && tearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
+    last_swap_ms_ = float(PerfMs(perf_swap));
+    g_perf.swap += last_swap_ms_;
+    // a flip model present unbinds the back buffer
+    bound_rt_ = bound_ds_ = nullptr;
+    CountFps();
+    // the next frame's HUD boundary (this one was the replay's)
+    aa_scene_ = aa_done_ = false;
+    aa_bb_ = 0;
+}
+
+// the GPU has not finished the replay shown before the last one: showing another would only queue behind it
+bool D3D11Backend::ShowBehind() {
+    ID3D11Query* done = show_done_[shows_ % 2].Get();
+    return shows_ >= 2 && done && ctx_->GetData(done, nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_FALSE;
+}
+
+// a copy of a colour target as it is now: the title draws its next frame into the same memory
+void D3D11Backend::Snapshot(Target& to, const Target& t) {
+    if (!to.res || to.w != t.w || to.h != t.h || to.fmt != t.fmt) {
+        to = Target{};
+        D3D11_TEXTURE2D_DESC td = Texture2DDesc(t.fmt, t.w, t.h);
+        if (FAILED(dev_->CreateTexture2D(&td, nullptr, &to.res)) ||
+            FAILED(dev_->CreateShaderResourceView(to.res.Get(), nullptr, &to.srv))) {
+            to = Target{};
+            return;
+        }
+    }
+    to.fmt = t.fmt;
+    to.w = t.w, to.h = t.h, to.gw = t.gw, to.gh = t.gh;
+    to.depth = t.depth;
+    to.data = t.data, to.bytes = t.bytes;
+    to.range = t.range, to.tag = t.tag;
+    to.epoch = ~0ull;  // never reloaded from guest memory: it is the picture as it was
+    to.drawn = true;
+    ctx_->CopyResource(to.res.Get(), t.res.Get());
 }
 
 void D3D11Backend::ReleaseOldTextures() {
@@ -2080,7 +2252,10 @@ void D3D11Backend::CountFps() {
     }
 }
 
-void D3D11Backend::Present(const Surface& front) {
+void D3D11Backend::Present(const Surface& front) { PresentFrame(front, true); }
+void D3D11Backend::EndFrame(const Surface& front) { PresentFrame(front, false); }
+
+void D3D11Backend::PresentFrame(const Surface& front, bool show) {
     PerfScope perf_present{g_perf.present};
     if (cap_.file) {
         FinishCapture(front);
@@ -2091,20 +2266,28 @@ void D3D11Backend::Present(const Surface& front) {
     Target* t = EnsureTarget(front, false);
     if (t && LatchCpuWrite(*t)) UploadTarget(*t, front);
     if (ramp_dirty_) UploadGammaRamp();
-    DrawFrame(t);
-    bool vsync = app::Get().vsync;
-    auto perf_swap = PerfClock::now();
-    swap_->Present(vsync ? 1 : 0, !vsync && tearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
-    g_perf.swap += PerfMs(perf_swap);
-    // a flip model present unbinds the back buffer
-    bound_rt_ = bound_ds_ = nullptr;
+    if (show) {
+        DrawFrame(t);
+        bool vsync = app::Get().vsync;
+        auto perf_swap = PerfClock::now();
+        swap_->Present(vsync ? 1 : 0, !vsync && tearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
+        last_swap_ms_ = float(PerfMs(perf_swap));
+        g_perf.swap += last_swap_ms_;
+        // a flip model present unbinds the back buffer
+        bound_rt_ = bound_ds_ = nullptr;
+    } else {
+        // its replays show it: the frame as it ended is held for the ones that cannot, and the GPU starts on it now
+        if (t) Snapshot(replay_.held, *t);
+        ctx_->Flush();
+    }
 
     DeliverReports();
     presents_++;
     presents_seen_.store(presents_);
+    replay_.FrameEnd(show);
     PollLate();
     ReleaseOldTextures();
-    CountFps();
+    if (show) CountFps();
     if (diag::Perf()) LogPerf();
     ApplySettings();
     // the next frame's HUD boundary
@@ -2120,6 +2303,36 @@ void D3D11Backend::ApplySettings() {
     targets_.clear();
     scale_ = want;
     bound_rt_ = bound_ds_ = nullptr;
+}
+
+// a recording's start: nothing the frames before it left, so its playback starts alike
+void D3D11Backend::TraceReset() {
+    Flush();
+    ctx_->OMSetRenderTargets(0, nullptr, nullptr);
+    targets_.clear();
+    textures_.clear();
+    replay_.Reset();
+    target_used_.clear();
+    recent_used_ = {};
+    {
+        std::lock_guard lock(late_lock_);
+        late_.clear();
+    }
+    bound_rt_ = bound_ds_ = nullptr;
+    frames_shown_ = 0;
+}
+
+void D3D11Backend::TraceCounters(uint64_t* c, bool set) {
+    if (set) {
+        presents_ = c[0];
+        presents_seen_.store(presents_);
+        replay_.frame = c[1];
+    } else {
+        c[0] = presents_;
+        c[1] = replay_.frame;
+        c[2] = guest_w_;
+        c[3] = guest_h_;
+    }
 }
 
 // the target shrunk with o when it is not guest sized BGRA; res null on failure

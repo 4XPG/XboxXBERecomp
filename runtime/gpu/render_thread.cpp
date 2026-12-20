@@ -3091,6 +3091,7 @@ public:
             }
         }
         inner_->DrainFrames();
+        inner_->LogInterpStats("trace");
         inner_->TakeGpuTimes(info.gpu);
         inner_->SetFrameSink(nullptr);
         inner_->SetGpuTiming(false);

@@ -438,10 +438,8 @@ void Graphics(Settings& s) {
         s.render_percent = uint32_t(percents[p]);
         Save();
     }
-    if (s.renderer != Renderer::D3D12) {
-        RowFixed("Frame interpolation", "Off", "Direct3D 12 only: the other renderers present the game's frames as they are.");
-    } else if (RowCheck("Frame interpolation", &s.frame_interpolation,
-                        "Frames drawn between the title's at the monitor's refresh; applies at once.")) {
+    if (RowCheck("Frame interpolation", &s.frame_interpolation,
+                 "Frames drawn between the title's at the monitor's refresh; applies at once.")) {
         Save();
     }
     {
@@ -455,8 +453,8 @@ void Graphics(Settings& s) {
         std::vector<const char*> icnames;
         for (const auto& n : inames) icnames.push_back(n.c_str());
         int ic = int(std::find(icaps.begin(), icaps.end(), s.interp_fps_cap) - icaps.begin());
-        if (!s.frame_interpolation || s.renderer != Renderer::D3D12)
-            RowFixed("Interpolated FPS limit", icnames[ic], "Applies only with frame interpolation on, on Direct3D 12.");
+        if (!s.frame_interpolation)
+            RowFixed("Interpolated FPS limit", icnames[ic], "Applies only with frame interpolation on.");
         else if (RowChoice("Interpolated FPS limit", &ic, icnames.data(), int(icnames.size()),
                            "Paces the frames drawn between the game's; Refresh rate is the usual choice.")) {
             s.interp_fps_cap = icaps[ic];

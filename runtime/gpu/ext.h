@@ -28,8 +28,6 @@ struct Target : TargetBase {
     D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
     Microsoft::WRL::ComPtr<ID3D12Resource> fb;  // copy read by draws that sample the target they render to
     D3D12_RESOURCE_STATES fb_state = D3D12_RESOURCE_STATE_COPY_DEST;
-    uint64_t replay_pass = 0;  // frame interpolation: the replay that last drew it
-    uint64_t frame_drawn = ~0ull;  // frame interpolation: the title's frame that last drew it
     // MSAA twin (Renderer::msaa_): this target's multisampled draw surface, resolved into res when read
     Microsoft::WRL::ComPtr<ID3D12Resource> ms;
     uint32_t ms_view = 0;

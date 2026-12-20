@@ -385,7 +385,13 @@ int PlayTrace(HINSTANCE inst, const wchar_t* path) {
     ImGui::CreateContext();
     ImGui::GetIO().IniFilename = nullptr;
     ImGui_ImplWin32_Init(g_hwnd);
-    auto backend = gpu::CreateBackend();
+    // XBE_TRACE_RENDERER=d3d11|vulkan: played through that renderer; Direct3D 12 otherwise, as traces are recorded
+    std::unique_ptr<gpu::Backend> backend;
+    char name[16] = {};
+    GetEnvironmentVariableA("XBE_TRACE_RENDERER", name, sizeof(name));
+    if (!strcmp(name, "d3d11")) backend = gpu::CreateD3D11Backend();
+    else if (!strcmp(name, "vulkan")) backend = gpu::CreateVulkanBackend();
+    else backend = gpu::CreateBackend();
     if (!backend->Init(h.guest_w, h.guest_h)) return 1;
     int code = gpu::PlayTrace(std::move(backend), path);
     logx::Flush();

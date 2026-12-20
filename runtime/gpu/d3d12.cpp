@@ -37,6 +37,7 @@
 #include "gpu/backend.h"
 #include "gpu/backend_common.h"
 #include "gpu/ext.h"
+#include "gpu/replay.h"  // kReplayKey
 #include "gpu/smaa.h"
 #include "gpu/shaders.h"
 #include "gpu/texture.h"
@@ -62,7 +63,6 @@ constexpr uint32_t kRtvCount = 1024;
 constexpr uint32_t kDsvCount = 256;
 constexpr uint32_t kQueries = 8192;  // occlusion queries in flight, several frames of counted draws
 constexpr uint32_t kNoQuery = ~0u;
-constexpr uint64_t kReplayKey = 1ull << 33;  // frame interpolation: a replayed frame's own targets
 
 const char* kDepthResolveHlsl = R"(
 Texture2DMS<float> img : register(t0);

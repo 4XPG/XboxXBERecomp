@@ -28,8 +28,10 @@
 #include "core/log.h"
 #include "gpu/backend_common.h"
 #include "gpu/ext.h"  // Extension, g_extension: the Sample hook in BindTexture
+#include "gpu/replay.h"
 #include "gpu/spirv.h"
 #include "gpu/texturedumper.h"
+#include "gpu/trace.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
 
@@ -543,6 +545,20 @@ public:
     void GetReport(uint32_t report) override { reports_.push_back({report, counted_}); }
     void WaitGpuFrame(uint64_t n) override;
     bool Lost() override { return lost_; }
+    void EndFrame(const Surface& front) override;
+    void SetReplay(bool on) override;
+    void SetReplayExtra(bool on) override { replay_.extra = on; }
+    bool Interpolates() const override { return true; }
+    void SetInterpolation(bool on) override { replay_.interp = on; }
+    void ShowReplay(const Surface& front) override;
+    bool ShowBehind() override { return Completed() < show_value_[shows_ % 2]; }
+    void LogInterpStats(const char* why) override { replay_.Log("vulkan", why); }
+    void TraceReset() override;
+    void TraceCounters(uint64_t* c, bool set) override;
+    void SetFrameSink(FrameSink* sink) override { sink_ = sink; }
+    void DrainFrames() override {}  // DeliverShown waits for each
+    uint64_t FramesShown() const override { return frames_shown_; }
+    float LastSwapMs() const override { return last_swap_ms_; }
 
 private:
     struct Frame {
@@ -551,7 +567,12 @@ private:
         VkCommandBuffer cmd = VK_NULL_HANDLE;
         Buffer ring;
         uint64_t used = 0;
-        uint64_t value = 0;  // the timeline value its last submit signals
+        uint64_t resets = 0;  // times recycled: what was uploaded before is gone
+        uint64_t value = 0;  // the timeline value its last submit signals, or the last one that reads its ring
+        // upload and cmd pairs of the pool: the first is the frame's, a later one takes over after each submit the
+        // frame goes on from (GoOn)
+        std::vector<VkCommandBuffer> parts;
+        uint32_t part = 0;
         VkSemaphore acquired = VK_NULL_HANDLE;
         Garbage garbage;
     };
@@ -585,7 +606,8 @@ private:
     VkCommandBuffer Cmd() { return CurrentFrame().cmd; }
     void Begin();
     void Submit(bool wait, const Presenting* p = nullptr);
-    void RecycleFrame(Frame& f);
+    void RecycleFrame(Frame& f, bool uploads = true);
+    void GoOn();
     uint64_t Completed();
     void WaitValue(uint64_t v);
     void Transition(Image& img, VkImageLayout to);
@@ -710,6 +732,11 @@ private:
     void RenderUi();
     void PresentImage(uint32_t index);
     void ResetFrame();
+    void PresentFrame(const Surface& front, bool to_window);  // false: the frame ends unshown, its replays show it
+    void Snapshot(Target& to, Target& t);
+    void ReleaseReplay();
+    void CopyShown(Image& bb);
+    void DeliverShown();
     void ReleaseOldTextures();
     void CountFps();
     void ApplySettings();
@@ -867,6 +894,38 @@ private:
 
     Assembled asm_;  // kept between draws for its buffers
     uint64_t presents_ = 0;
+
+    // frame interpolation (replay.h): a title frame's draw as uploaded, for its replays
+    struct Span {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceSize at = 0, bytes = 0, stride = 0;
+    };
+    struct KeptDraw {
+        bool valid = false;
+        uint32_t slot = 0;    // the frame slot uploaded in, and its resets then
+        uint64_t resets = 0;
+        uint32_t buffers = 0;
+        Span vb[16], ib;
+    };
+    const KeptDraw* Kept(const Assembled& a) const;
+    Replay<Target, KeptDraw> replay_;
+    // a replay's swap chain image is acquired on a semaphore of its own (the frame slot's is the title frame's),
+    // free again once the submit that waited on it is done
+    struct ShowSlot {
+        VkSemaphore acquired = VK_NULL_HANDLE;
+        uint64_t value = 0;
+    };
+    ShowSlot show_slots_[4];
+    uint64_t show_value_[2] = {};  // what the last two replays shown signal: ShowBehind's
+    uint64_t shows_ = 0;
+    FrameSink* sink_ = nullptr;
+    Buffer shown_rb_;  // the shown frame on its way to the sink
+    uint64_t shown_bytes_ = 0;
+    uint32_t shown_w_ = 0, shown_h_ = 0;
+    bool shown_pending_ = false;
+    bool swap_readable_ = false;  // swap chain images can be copied from
+    uint64_t frames_shown_ = 0;   // DrawFrame's count: the sink's index
+    float last_swap_ms_ = 0;
     double fps_ = 0;
     std::chrono::steady_clock::time_point fps_t_ = std::chrono::steady_clock::now();
     uint64_t fps_n_ = 0;
@@ -928,6 +987,12 @@ VulkanBackend::~VulkanBackend() {
             for (Buffer& b : l.rb) DestroyBuffer(b);
             DestroyImage(l.down);
         }
+        for (auto* inputs : {&replay_.inputs, &replay_.inputs_next}) {
+            for (auto& [key, t] : *inputs) DestroyImage(t.img);
+        }
+        DestroyImage(replay_.held.img);
+        for (ShowSlot& s : show_slots_) vkDestroySemaphore(device_, s.acquired, nullptr);
+        DestroyBuffer(shown_rb_);
         for (Frame& f : frames_) {
             DestroyGarbage(f.garbage);
             DestroyBuffer(f.ring);
@@ -1209,6 +1274,7 @@ bool VulkanBackend::CreateFrames() {
         if (vkAllocateCommandBuffers(device_, &ai, cbs) != VK_SUCCESS) return false;
         f.upload = cbs[0];
         f.cmd = cbs[1];
+        f.parts = {cbs[0], cbs[1]};
         if (!CreateBuffer(kUploadSize, kRingUsage, kHostWrite, f.ring)) return false;
         VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         if (vkCreateSemaphore(device_, &si, nullptr, &f.acquired) != VK_SUCCESS) return false;
@@ -1465,13 +1531,46 @@ void VulkanBackend::Submit(bool wait, const Presenting* p) {
     f.value = value_;
     if (!wait) return;
     WaitValue(value_);
-    RecycleFrame(f);
+    // a title frame's uploads are its replays' geometry: they stay while the ring has room for the rest of it
+    RecycleFrame(f, !(replay_.interp && f.used < kUploadSize / 2));
 }
 
-void VulkanBackend::RecycleFrame(Frame& f) {
+// uploads false: the ring is left as it is, for what still reads it
+void VulkanBackend::RecycleFrame(Frame& f, bool uploads) {
     vkResetCommandPool(device_, f.pool, 0);
     DestroyGarbage(f.garbage);
-    f.used = 0;
+    if (uploads) {
+        f.used = 0;
+        f.resets++;
+    }
+    f.part = 0;
+    f.upload = f.parts[0];
+    f.cmd = f.parts[1];
+    Begin();
+}
+
+// the frame goes on after a submit the GPU may not have run yet: in the pool's next pair of command buffers, its
+// ring and garbage as they are
+void VulkanBackend::GoOn() {
+    Frame& f = CurrentFrame();
+    f.part++;
+    if (f.parts.size() < size_t(f.part + 1) * 2) {
+        VkCommandBuffer cbs[2];
+        VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ai.commandPool = f.pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 2;
+        if (vkAllocateCommandBuffers(device_, &ai, cbs) != VK_SUCCESS) {
+            // none to go on in: wait for what the frame has sent and start it over
+            WaitValue(value_);
+            RecycleFrame(f);
+            return;
+        }
+        f.parts.push_back(cbs[0]);
+        f.parts.push_back(cbs[1]);
+    }
+    f.upload = f.parts[size_t(f.part) * 2];
+    f.cmd = f.parts[size_t(f.part) * 2 + 1];
     Begin();
 }
 
@@ -1801,7 +1900,7 @@ void VulkanBackend::ClearImage(Image& img) {
 
 // a smaller depth surface laid on the depth buffer's memory is a target of its own
 uint64_t VulkanBackend::SizedTargetKey(uint32_t data, bool depth, uint32_t gw, uint32_t gh) const {
-    uint64_t key = TargetMapKey(data, depth);
+    uint64_t key = TargetMapKey(data, depth) | replay_.Key();
     bool small_depth = depth && (gw != guest_w_ || gh != guest_h_);
     if (!small_depth) return key;
     return key | uint64_t(gw) << kKeyWidthShift | uint64_t(gh) << kKeyHeightShift;
@@ -1830,7 +1929,10 @@ Target* VulkanBackend::EnsureTarget(const Surface& s, bool depth) {
     uint64_t key = SizedTargetKey(data, depth, gw, gh);
     UpdateTargetUsed(data);
     auto it = targets_.find(key);
-    if (it != targets_.end() && it->second.gw == gw && it->second.gh == gh) return &it->second;
+    if (it != targets_.end() && it->second.gw == gw && it->second.gh == gh) {
+        replay_.Bound(it->second);
+        return &it->second;
+    }
     if (it != targets_.end()) ReleaseTarget(it);
     Target t;
     t.depth = depth;
@@ -1842,6 +1944,7 @@ Target* VulkanBackend::EnsureTarget(const Surface& s, bool depth) {
     t.bytes = depth ? gw * gh * 4 : GuestPitch(gw) * gh;
     t.epoch = DirtyEpoch(data);
     t.sig = MemSig(data, t.bytes);
+    replay_.Bound(t);
     auto& ref = targets_[key] = std::move(t);
     return &ref;
 }
@@ -1990,6 +2093,7 @@ bool VulkanBackend::DepthCopy(const State& s) {
     float none[4] = {};
     DrawFullScreen(p, none, sizeof(none), views);
     dst.drawn = true;
+    replay_.Drew(dst);
     return true;
 }
 
@@ -2001,8 +2105,12 @@ bool VulkanBackend::BindTargets(const State& s) {
     if (rt) {
         if (LatchTargetWrite(write_latch_, *rt)) UploadTarget(*rt, s.rt);
         rt->drawn = true;
+        replay_.Drew(*rt);
     }
-    if (ds) ds->drawn = true;
+    if (ds) {
+        ds->drawn = true;
+        replay_.Drew(*ds);
+    }
     bound_rt_ = rt;
     bound_ds_ = ds;
     return true;
@@ -2050,10 +2158,12 @@ VkImageView VulkanBackend::BindTexture(const State& s, int stage, DrawTextures& 
     uint64_t alt = 0;
     bool box = true;
     if (ext_) ext_->Sample(d.data, fi.depth, stage, alt, stages.k[stage], box);
-    auto tit = targets_.find(SizedTargetKey(d.data, fi.depth, d.width, d.height) | alt);
-    if (tit != targets_.end() && !d.cube && d.depth == 1 && !fi.compressed) {
-        return BindTargetTexture(s, stage, d, tit->second, box, stages);
-    }
+    uint64_t key = SizedTargetKey(d.data, fi.depth, d.width, d.height) | alt;
+    auto tit = targets_.find(key);
+    bool as_target = !d.cube && d.depth == 1 && !fi.compressed;
+    Target* hit = replay_.Sampled(targets_, key, tit != targets_.end() ? &tit->second : nullptr, as_target,
+                                  [this](Target& to, Target& from) { Snapshot(to, from); });
+    if (hit && as_target) return BindTargetTexture(s, stage, d, *hit, box, stages);
     return BindGuestTexture(s, stage, d, fi, stages);
 }
 
@@ -2540,18 +2650,58 @@ void VulkanBackend::CaptureTextures(const State& s, const DrawTextures& stages) 
     }
 }
 
+// the replayed draw's geometry as its title frame uploaded it, when its frame slot has not been recycled since and
+// it is laid out alike
+const VulkanBackend::KeptDraw* VulkanBackend::Kept(const Assembled& a) const {
+    const KeptDraw* k = replay_.Kept();
+    if (!k || !k->valid || frames_[k->slot].resets != k->resets || k->buffers != a.buffer_count) return nullptr;
+    for (uint32_t i = 0; i < a.buffer_count; i++) {
+        if (k->vb[i].bytes != a.buffers[i].bytes || k->vb[i].stride != a.buffers[i].stride) return nullptr;
+    }
+    VkDeviceSize ibytes = a.index_count * (a.index16 ? 2 : 4);
+    if (k->ib.bytes != ibytes || (ibytes && k->ib.stride != (a.index16 ? 2u : 4u))) return nullptr;
+    return k;
+}
+
 void VulkanBackend::DrawGeometry(const Assembled& a) {
     VkBuffer bufs[16];
     VkDeviceSize offsets[16];
     VkDeviceSize strides[16];
+    // a replay draws what its title frame uploaded; a title frame's upload is noted for its replays
+    const KeptDraw* k = Kept(a);
+    KeptDraw now;
+    now.valid = true;
+    now.slot = uint32_t(frame_ % kFrames);
+    now.resets = CurrentFrame().resets;
+    now.buffers = a.buffer_count;
     for (uint32_t i = 0; i < a.buffer_count; i++) {
         const VertexBuffer& b = a.buffers[i];
-        Alloc vb = Upload(b.bytes, 16);
-        if (!vb.cpu) return;
-        std::memcpy(vb.cpu, b.src, b.bytes);
-        bufs[i] = vb.buffer;
-        offsets[i] = vb.offset;
+        if (k) {
+            bufs[i] = k->vb[i].buffer;
+            offsets[i] = k->vb[i].at;
+        } else {
+            Alloc vb = Upload(b.bytes, 16);
+            if (!vb.cpu) return;
+            std::memcpy(vb.cpu, b.src, b.bytes);
+            bufs[i] = vb.buffer;
+            offsets[i] = vb.offset;
+            now.vb[i] = {vb.buffer, vb.offset, b.bytes, b.stride};
+            // a buffer of its own goes with the frame's garbage, the ring's bytes stay until it is recycled
+            now.valid = now.valid && vb.buffer == CurrentFrame().ring.buffer;
+        }
         strides[i] = b.stride;
+    }
+    if (a.index_count && !k) {
+        uint32_t ibytes = a.index_count * (a.index16 ? 2 : 4);
+        Alloc ib = Upload(ibytes, 4);
+        if (!ib.cpu) return;
+        std::memcpy(ib.cpu, a.index_src, ibytes);
+        now.ib = {ib.buffer, ib.offset, ibytes, a.index16 ? 2u : 4u};
+        now.valid = now.valid && ib.buffer == CurrentFrame().ring.buffer;
+    }
+    replay_.Count(k != nullptr);
+    if (!k) {
+        if (KeptDraw* keep = replay_.Keep()) *keep = now;
     }
     if (a.buffer_count) vkCmdBindVertexBuffers2(Cmd(), 0, a.buffer_count, bufs, offsets, nullptr, strides);
     vkCmdSetPrimitiveTopology(Cmd(), Topology(a));
@@ -2559,11 +2709,8 @@ void VulkanBackend::DrawGeometry(const Assembled& a) {
         vkCmdDraw(Cmd(), a.draw_count, 1, 0, 0);
         return;
     }
-    uint32_t ibytes = a.index_count * (a.index16 ? 2 : 4);
-    Alloc ib = Upload(ibytes, 4);
-    if (!ib.cpu) return;
-    std::memcpy(ib.cpu, a.index_src, ibytes);
-    vkCmdBindIndexBuffer(Cmd(), ib.buffer, ib.offset, a.index16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+    const Span& ib = k ? k->ib : now.ib;
+    vkCmdBindIndexBuffer(Cmd(), ib.buffer, ib.at, a.index16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
     vkCmdDrawIndexed(Cmd(), a.index_count, 1, 0, a.base_vertex, 0);
 }
 
@@ -2572,6 +2719,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         Draw(SpriteStageZero(s), prim, start, count, indices);
         return;
     }
+    replay_.NextDraw();
     PerfScope perf_draw{g_perf.draw};
     g_perf.draws++;
     if (cap_.file) CapStep(s.rt);
@@ -2652,7 +2800,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
 // a draw while the title counts visible pixels gets an occlusion query of its own, kNoQuery otherwise; a query
 // the GPU has not run since its last use leaves the draw uncounted
 uint32_t VulkanBackend::BeginCountedDraw(const State& s) {
-    if (!s.simple[kMCountEnable >> 2] || !query_pool_) return kNoQuery;
+    if (replay_.on || !s.simple[kMCountEnable >> 2] || !query_pool_) return kNoQuery;
     uint32_t query = query_next_ % kQueries;
     if (query_value_[query] > Completed()) return kNoQuery;
     query_next_++;
@@ -2732,6 +2880,7 @@ void VulkanBackend::ClearTarget(Target& t, const State& s, const ClearArgs& c, s
         if (r.right > r.left && r.bottom > r.top) cr.push_back({Rect(r), 0, 1});
     }
     t.drawn = true;
+    replay_.Drew(t);
     if (cr.empty()) return;
     if (!t.depth && mask != kAllChannels) {
         ClearChannels(t, col, mask, cr);
@@ -2813,6 +2962,7 @@ void VulkanBackend::CopyByDraw(Target& src_t, Target& dst_t, const CopyList& l) 
         Blit(src_t.img.view, uv, {.alpha = true, .taps = taps, .mul = 1 / dst_t.range, .rtv = dst_t.fmt});
     }
     dst_t.drawn = true;
+    replay_.Drew(dst_t);
 }
 
 // one image copy per rect, clamped to both targets
@@ -2857,6 +3007,7 @@ void VulkanBackend::CopyByRegion(Target& src_t, Target& dst_t, const CopyList& l
                        regions.data());
     }
     dst_t.drawn = true;
+    replay_.Drew(dst_t);
 }
 
 void VulkanBackend::Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects,
@@ -2868,6 +3019,7 @@ void VulkanBackend::Copy(const Surface& src, const Surface& dst, uint32_t count,
         if (src_t) from = src_t->drawn ? "target" : "idle target";
         fprintf(cap_.file, "%04u copy %08X %s to %08X\n", cap_.i++, src.data, from, dst.data);
     }
+    if (replay_.SkipsCopy(!src_t || !src_t->drawn)) return;
     // pixels the CPU made: the copy happens in memory, textures and targets pick it up from there
     if (!src_t || !src_t->drawn) {
         if (CopySurfaceMemory(src, dst, count, src_rects, dst_points)) {
@@ -2981,6 +3133,9 @@ bool VulkanBackend::CreateSwapChain(uint32_t w, uint32_t h, bool vsync, bool hdr
     ci.imageExtent = extent;
     ci.imageArrayLayers = 1;
     ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    // copied from for a frame sink, where the surface allows it
+    swap_readable_ = caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    if (swap_readable_) ci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ci.preTransform = caps.currentTransform;
     ci.compositeAlpha = composite;
@@ -3076,6 +3231,7 @@ bool VulkanBackend::Acquire(VkSemaphore acquired, uint32_t& index) {
 }
 
 void VulkanBackend::DrawFrame(Target* t, uint32_t index) {
+    frames_shown_++;
     if (t) Transition(t->img, kReadOnly);
     Image& bb = swap_images_[index];
     // what the image held is not kept
@@ -3096,7 +3252,11 @@ void VulkanBackend::DrawFrame(Target* t, uint32_t index) {
     VkClearRect all{{{0, 0}, {bb_w_, bb_h_}}, 0, 1};
     vkCmdClearAttachments(Cmd(), 1, &black, 1, &all);
     if (t) BlitFrame(*t);
-    RenderUi();
+    if (sink_ && swap_readable_) {
+        CopyShown(bb);
+        BeginRendering(&bb, nullptr);
+    }
+    if (!trace::g_play) RenderUi();
     Transition(bb, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
 }
 
@@ -3297,7 +3457,112 @@ void VulkanBackend::CountFps() {
     }
 }
 
-void VulkanBackend::Present(const Surface& front) {
+// the swap chain image as BlitFrame left it, into the sink's buffer
+void VulkanBackend::CopyShown(Image& bb) {
+    uint64_t bytes = uint64_t(bb_w_) * bb_h_ * 4;
+    if (shown_bytes_ < bytes) {
+        Retire(shown_rb_);
+        shown_bytes_ = 0;
+        if (!CreateBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, kHostRead, shown_rb_)) return;
+        shown_bytes_ = bytes;
+    }
+    CopyToBuffer(bb, shown_rb_, bb_w_, bb_h_);
+    shown_w_ = bb_w_;
+    shown_h_ = bb_h_;
+    shown_pending_ = true;
+}
+
+// after the submit that carries the copy; waits for the GPU
+void VulkanBackend::DeliverShown() {
+    if (!shown_pending_) return;
+    shown_pending_ = false;
+    WaitValue(value_);
+    if (sink_) sink_->Shown(frames_shown_ - 1, shown_rb_.mem.map, shown_w_, shown_h_, shown_w_ * 4);
+}
+
+void VulkanBackend::SetReplay(bool on) {
+    if (on == replay_.on) return;
+    if (on) replay_.Begin(cap_);
+    else replay_.End(cap_);
+    bound_rt_ = bound_ds_ = nullptr;
+}
+
+// the replayed frame between the title's: shown, then recording goes on in the same frame slot
+void VulkanBackend::ShowReplay(const Surface& front) {
+    PerfScope perf_present{g_perf.present};
+    replay_.shows++;
+    DetectHdr();
+    ResizeSwap();
+    // the replay's front buffer when it drew the whole frame, else the title's frame as it ended
+    Target* t = FindTarget(front, false);
+    if (!replay_.Whole(t)) t = replay_.held.img.image ? &replay_.held : nullptr;
+    if (ramp_dirty_) UploadGammaRamp();
+    ShowSlot& slot = show_slots_[shows_ % std::size(show_slots_)];
+    WaitValue(slot.value);
+    VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    bool ready = slot.acquired || vkCreateSemaphore(device_, &si, nullptr, &slot.acquired) == VK_SUCCESS;
+    uint32_t index = 0;
+    auto perf_swap = PerfClock::now();
+    bool show = ready && !minimized_ && swapchain_ && Acquire(slot.acquired, index);
+    last_swap_ms_ = float(PerfMs(perf_swap));
+    if (show) DrawFrame(t, index);
+    Presenting p{slot.acquired, show ? rendered_[index] : VK_NULL_HANDLE};
+    Submit(false, show ? &p : nullptr);
+    if (show) slot.value = value_;
+    show_value_[shows_++ % 2] = value_;
+    // the replay read the ring of the frame it replayed: that slot is not recycled before the GPU has
+    Frame& replayed = frames_[(frame_ + kFrames - 1) % kFrames];
+    replayed.value = std::max(replayed.value, value_);
+    if (show) {
+        perf_swap = PerfClock::now();
+        PresentImage(index);
+        last_swap_ms_ += float(PerfMs(perf_swap));
+    }
+    g_perf.swap += last_swap_ms_;
+    DeliverShown();
+    GoOn();
+    CountFps();
+    // the next frame's HUD boundary (this one was the replay's)
+    aa_scene_ = aa_done_ = false;
+    aa_bb_ = 0;
+}
+
+// a copy of a colour target as it is now: the title draws its next frame into the same memory
+void VulkanBackend::Snapshot(Target& to, Target& t) {
+    if (!to.img.image || to.w != t.w || to.h != t.h || to.fmt != t.fmt) {
+        Retire(to.img);
+        to = Target{};
+        if (!CreateImage({Vk(t.fmt), t.w, t.h, kTextureUsage}, to.img)) return;
+    }
+    to.fmt = t.fmt;
+    to.w = t.w, to.h = t.h, to.gw = t.gw, to.gh = t.gh;
+    to.depth = t.depth;
+    to.data = t.data, to.bytes = t.bytes;
+    to.range = t.range, to.tag = t.tag;
+    to.epoch = ~0ull;  // never reloaded from guest memory: it is the picture as it was
+    to.drawn = true;
+    Transition(t.img, kCopySource);
+    Transition(to.img, kCopyDest);
+    EndRendering();
+    VkImageSubresourceLayers layer{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    VkImageCopy c{layer, {0, 0, 0}, layer, {0, 0, 0}, {t.w, t.h, 1}};
+    vkCmdCopyImage(Cmd(), t.img.image, kCopySource, to.img.image, kCopyDest, 1, &c);
+    Transition(to.img, kReadOnly);
+}
+
+// the pictures kept for replays go, after the frame that may still read them
+void VulkanBackend::ReleaseReplay() {
+    for (auto* inputs : {&replay_.inputs, &replay_.inputs_next}) {
+        for (auto& [key, t] : *inputs) Retire(t.img);
+    }
+    Retire(replay_.held.img);
+    replay_.Reset();
+}
+
+void VulkanBackend::Present(const Surface& front) { PresentFrame(front, true); }
+void VulkanBackend::EndFrame(const Surface& front) { PresentFrame(front, false); }
+
+void VulkanBackend::PresentFrame(const Surface& front, bool to_window) {
     PerfScope perf_present{g_perf.present};
     if (cap_.file) {
         FinishCapture(front);
@@ -3312,31 +3577,70 @@ void VulkanBackend::Present(const Surface& front) {
     Frame& f = CurrentFrame();
     uint32_t index = 0;
     auto perf_swap = PerfClock::now();
-    bool show = !minimized_ && swapchain_ && Acquire(f.acquired, index);
-    g_perf.swap += PerfMs(perf_swap);
+    bool show = to_window && !minimized_ && swapchain_ && Acquire(f.acquired, index);
+    last_swap_ms_ = float(PerfMs(perf_swap));
     if (show) DrawFrame(t, index);
+    // its replays show it: the frame as it ended is held for the ones that cannot
+    else if (!to_window && t) Snapshot(replay_.held, *t);
     Presenting p{f.acquired, show ? rendered_[index] : VK_NULL_HANDLE};
     Submit(false, show ? &p : nullptr);
     present_value_[presents_ % (kFrames + 1)].store(value_);
     if (show) {
         perf_swap = PerfClock::now();
         PresentImage(index);
-        g_perf.swap += PerfMs(perf_swap);
+        last_swap_ms_ += float(PerfMs(perf_swap));
     }
+    g_perf.swap += last_swap_ms_;
+    DeliverShown();
 
     DeliverReports();
     presents_++;
     presents_seen_.store(presents_);
+    replay_.FrameEnd(to_window);
     frame_++;
     ResetFrame();
     ReleaseOldTextures();
-    CountFps();
+    if (to_window) CountFps();
     if (diag::Perf()) LogPerf();
     ApplySettings();
     if (cache_unsaved_ && std::chrono::steady_clock::now() - cache_t_ > kCacheIdle) SavePipelineCache();
     // the next frame's HUD boundary
     aa_scene_ = aa_done_ = false;
     aa_bb_ = 0;
+}
+
+// a recording's start: nothing the frames before it left, so its playback starts alike
+void VulkanBackend::TraceReset() {
+    Flush();
+    ReleaseTargets();
+    for (auto& [key, tx] : textures_) Retire(tx.img);
+    textures_.clear();
+    ReleaseReplay();
+    target_used_.clear();
+    recent_used_ = {};
+    {
+        std::lock_guard lock(late_lock_);
+        for (auto& [data, l] : late_) {
+            for (Buffer& b : l.rb) Retire(b);
+            Retire(l.down);
+        }
+        late_.clear();
+    }
+    frames_shown_ = 0;
+}
+
+// the frame slots keep their own count
+void VulkanBackend::TraceCounters(uint64_t* c, bool set) {
+    if (set) {
+        presents_ = c[0];
+        presents_seen_.store(presents_);
+        replay_.frame = c[1];
+    } else {
+        c[0] = presents_;
+        c[1] = replay_.frame;
+        c[2] = guest_w_;
+        c[3] = guest_h_;
+    }
 }
 
 // the slot is not reused before the caller's wait: the title runs at most one present ahead
