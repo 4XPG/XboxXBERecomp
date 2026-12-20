@@ -644,6 +644,7 @@ private:
         int32_t match = -1;  // the frame before's draw this one continues
         bool carried = false;  // paired by the camera's move (Pair): one of the pieces of ground that stay put
         int8_t cut = -1;       // for those: 1 drawn as the frame has it, 0 blended, the same for all (Match)
+        uint32_t count = 0;    // its primitives: how much of the frame it is (Match)
         std::array<std::array<float, 4>, 192> vsc{};
         std::array<std::array<float, 16>, 3> xf{};  // view, projection, world
     };
@@ -725,6 +726,7 @@ private:
         DrawRec& d = rec_.draws.emplace_back();
         d.key = DrawKey(state_, c.a, c.c);
         d.loose = LooseKey(state_, c.a);
+        d.count = c.c;
         uint64_t h = d.key;
         auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
         for (const auto& st : state_.streams) mix(st.vb ? kernel::R32(st.vb + 4) : 0);  // headers are copies
@@ -789,8 +791,27 @@ private:
         Round(&DrawRec::ident, taken);
         Round(&DrawRec::key, taken);
         Round(&DrawRec::loose, taken);
+        bool gone = MostlyGone(taken);
         Arrivals();
         CutTogether();
+        if (gone) rec_.cut = true;
+    }
+
+    // Most of the frame before has left the view: drawn by none of this frame's draws, it cannot be drawn between
+    // them. A camera that swings from the horizon to straight down in two or three title frames (the replay's
+    // cockpit view, a fast look down in flight) leaves the ground the frame before showed behind it, and the frame's
+    // own ground, blended back toward the frame before's camera, was mostly out of view or past the far plane: the
+    // in-between frames showed the sea under a few tall buildings. 46% of the frame before's primitives went at
+    // both such swings in the user's city traces; flying about the city, at most 27% did, short of a turn up into
+    // the sky (40%), where the ground left early with a hard edge. Such a frame is drawn as it is (a cut).
+    static constexpr double kGone = 0.35;
+    bool MostlyGone(const std::vector<char>& taken) const {
+        uint64_t all = 0, gone = 0;
+        for (size_t i = 0; i < shown_.draws.size(); i++) {
+            all += shown_.draws[i].count;
+            if (!taken[i]) gone += shown_.draws[i].count;
+        }
+        return all && double(gone) > kGone * double(all);
     }
 
     // the draws not paired yet, grouped by one of their keys, paired within each group
