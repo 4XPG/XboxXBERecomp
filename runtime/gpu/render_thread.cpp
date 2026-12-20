@@ -635,6 +635,7 @@ private:
     // targets of its own: each draw matched to one of the frame before has its transforms (vertex constants, the
     // fixed function's view, projection and world) moved part way back toward it, by how far the display is
     // between the two frames' arrivals. The picture runs one title frame behind.
+    static constexpr uint16_t kNoMatrix = 0xFFFF;
     struct DrawRec {
         uint64_t key = 0;
         uint64_t loose = 0;  // the key without textures and count: an animated texture, a level of detail
@@ -646,8 +647,39 @@ private:
         bool carried = false;  // paired by the camera's move (Pair): one of the pieces of ground that stay put
         int8_t cut = -1;       // for those: 1 drawn as the frame has it, 0 blended, the same for all (Match)
         uint32_t count = 0;    // its primitives: how much of the frame it is (Match)
+        uint16_t mrow = kNoMatrix;  // a program's position is one matrix of four whole constant rows, from this one
+        bool rhw = false;           // the fixed function with positions already on screen: no transform moves it
+        uint64_t vs = 0;            // the program (its hash) or the fixed function's vertex format
+        bool turned = false;        // Matrices': the program keeps its matrix turned over (Form)
         std::array<std::array<float, 4>, 192> vsc{};
         std::array<std::array<float, 16>, 3> xf{};  // view, projection, world
+    };
+    using Mat4 = std::array<double, 16>;
+    // Camera-relative interpolation (below, FindRefs on): what a title frame's draws are drawn between the frames by
+    struct Ref {
+        Mat4 move{};   // a draw that stays put in this frame of reference: new matrix = old * move (right) or move * old
+        Mat4 back{};   // its inverse
+        Mat4 log{};    // of move, when it has one (screw): the frame of reference between the frames is exp((t - 1) log)
+        bool screw = false, cut = false, still = false, used = false;
+        bool solo = false;     // one draw's own move, which no other shares: for that draw alone
+        uint32_t members = 0;  // the draws that told it
+        uint64_t weight = 0;   // their primitives
+        float par = 0;         // how far its draws go across the picture past its turn (Shift), else Parallax's
+        double shift = 0, seen = 0;  // Shift's over the draws in view that told it, by their primitives
+        double la = 0, lb = 0; // the lens its draws are seen through (Lens), la 0 for none
+    };
+    struct Plan {
+        enum : uint8_t { kAsIs, kRows, kMatrix };
+        uint8_t kind = kAsIs;  // drawn as the frame has it; its rows blended (the draws without one matrix); its matrix
+        bool still = false;    // kMatrix: it stays put in its frame of reference
+        bool fixed = false;    // kMatrix: the fixed function's world, view and projection
+        int16_t ref = -1;      // kMatrix: the frame of reference (Frame::refs), -1 the screen's
+        uint32_t from = 0;     // kMatrix: Frame::from, the matrix it comes from as its frame of reference has it now
+        uint32_t rows = 0, rows_n = 0;  // Frame::rows: its other constants that move
+    };
+    struct RowFrom {
+        uint16_t row;  // a vertex constant, or 192 on a row of the fixed function's view (4 rows) and projection
+        float v[4];
     };
     struct Frame {
         State start;  // as the frame's first command found it
@@ -660,6 +692,12 @@ private:
         Clock::time_point at{};  // when the title presented it; zero for none
         bool open = false;
         bool cut = false;  // the camera cut or turned too far to blend: drawn as it is until the next (Match)
+        std::vector<Mat4> mats;      // each draw's matrix (Matrices): a program's, the fixed function's three as one
+        std::vector<char> has;       // and whether it has one
+        std::vector<Plan> plans;     // camera-relative interpolation: each draw's, empty for the frame matched before it
+        std::vector<Ref> refs;
+        std::vector<Mat4> from;
+        std::vector<RowFrom> rows;
     };
     static constexpr uint32_t kXf[3] = {2, 3, 256};  // D3DTS_VIEW, D3DTS_PROJECTION, D3DTS_WORLD
 
@@ -742,9 +780,17 @@ private:
             auto [it, made] = pos_rows_.try_emplace(state_.vs->hash);
             if (made) it->second = PositionConstants(state_.vs->program);
             if (std::any_of(it->second.begin(), it->second.end(), [](uint8_t l) { return l != 0; })) d.pos = &it->second;
+            d.vs = state_.vs->hash;
+        } else {
+            d.vs = state_.vs_handle;
+            // D3DFVF_XYZRHW, as the backends tell it (Pretransformed in vertex.cpp): titles pass FVFs that carry bit 0,
+            // and this one's HUD does. Taken for draws with a transform, they had the matrix the last flame left
+            // behind, and made a frame of reference of the step from one nozzle to the other.
+            d.rhw = !(state_.vs && !state_.vs->program.empty()) && (state_.vs_handle & 0xE) == 0x4;
         }
         d.vsc = state_.vsc;
         for (int i = 0; i < 3; i++) d.xf[i] = state_.transforms[kXf[i]];
+        if (size_t r = MatrixRow(d); r != kNoRow) d.mrow = uint16_t(r);
     }
 
     void KeepFrame(const Surface& front) {
@@ -757,7 +803,22 @@ private:
             st.gap_min = std::min(st.gap_min, gap);
             st.gap_max = std::max(st.gap_max, gap);
         }
-        Match();
+        auto t0 = Clock::now();
+        Matrices(rec_);
+        if (legacy_match_) Match();
+        else MatchRefs();
+        if (log_match_) {
+            double us = std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
+            cost_match_ += us;
+            cost_match_most_ = std::max(cost_match_most_, us);
+            if (++cost_matches_ % 250 == 0) {
+                LOGR("interp cost: match %.1f us a title frame (most %.1f), show %.1f us a frame over %llu (its draws included)",
+                     cost_match_ / 250, cost_match_most_, cost_shows_ ? cost_show_ / double(cost_shows_) : 0.0,
+                     (unsigned long long)cost_shows_);
+                cost_match_ = cost_match_most_ = cost_show_ = 0;
+                cost_shows_ = 0;
+            }
+        }
         older_ = std::move(before_);
         before_ = std::move(shown_.draws);
         bool first = shown_.at == Clock::time_point{};
@@ -1110,6 +1171,7 @@ private:
             }
             if (c.op != Op::Draw || di++ != leavers_[li].i) continue;
             const Leaver& l = leavers_[li++];
+            if (l.ref >= 0) leave_row_ = l.mrow;
             const Surface rt = h.rt, zs = h.zs;
             const Viewport vp = h.viewport;
             const uint32_t sc = h.scissor_count;
@@ -1122,9 +1184,14 @@ private:
             h.scissor_count = at.scissor_count, h.scissors = at.scissors;
             h.ss_offset_x = at.ss_offset_x, h.ss_offset_y = at.ss_offset_y, h.zscale = at.zscale;
             h.simple[kMCountEnable >> 2] = 0;
-            for (size_t i = 0; i < 16; i++) {
-                float& v = h.vsc[leave_row_ + i / 4][i % 4];
-                v += (float(l.fwd[i]) - v) * t;
+            if (l.ref >= 0) {  // camera-relative: where its frame of reference has it now, through that at t
+                Mat4 m = Mul(l.fwd, cams_[size_t(l.ref)]);
+                for (size_t i = 0; i < 16; i++) h.vsc[leave_row_ + i / 4][i % 4] = float(l.turned ? m[i % 4 * 4 + i / 4] : m[i]);
+            } else {
+                for (size_t i = 0; i < 16; i++) {
+                    float& v = h.vsc[leave_row_ + i / 4][i % 4];
+                    v += (float(l.fwd[i]) - v) * t;
+                }
             }
             inner_->Draw(h, c.a, c.b, c.c, c.d ? data : nullptr);
             h.rt = rt, h.zs = zs, h.viewport = vp, h.scissor_count = sc, h.scissors = scissors;
@@ -1181,7 +1248,6 @@ private:
     static constexpr size_t kFitCheck = 8;   // to's draws it is checked against
     static constexpr size_t kFitMost = 256;  // the most pairs of a group the camera's move is looked for in
     static constexpr size_t kFrameMoves = 16;  // the most groups' moves kept for the frame
-    using Mat4 = std::array<double, 16>;
     struct Cand {
         int tier;  // 0: carried exactly by the camera's move, paired before the others
         double d;
@@ -1314,14 +1380,24 @@ private:
 
     // The camera's move in a group (the matrices loaded): from a few of to's draws against each of from's, the move
     // that carries the most of to's checked draws exactly onto one of from's. Found when it carries two or more, and
-    // half of those checked. Pieces of ground alike and evenly spaced are carried as well by the move one piece over,
+    // half of those checked. Draws with one matrix are checked once: a flame's three layers are carried by any move
+    // that carries one of them, the move from one engine's flame to the other's too, and tell nothing more than one
+    // does. Pieces of ground alike and evenly spaced are carried as well by the move one piece over,
     // as far as their matrices tell: the move that keeps each piece's distance from the eye (which the camera's turn
     // does not change, and its travel changes a little) is the camera's. A piece moved by the spacing changes it by
     // thousands.
     bool FitCamera() {
         const size_t nf = mat_from_.size(), nt = mat_to_.size();
         if (nf < 2 || nt < 2 || nf * nt > kFitMost) return false;
-        const size_t seeds = std::min(nt, kFitSeeds), checks = std::min(nt, kFitCheck);
+        const size_t seeds = std::min(nt, kFitSeeds);
+        size_t checked[kFitCheck], checks = 0;
+        for (size_t c = 0, n = std::min(nt, kFitCheck); c < n; c++) {
+            const Mat4& m = mat_to_[c * nt / n];
+            bool again = false;
+            for (size_t k = 0; k < checks && !again; k++) again = Dist2(mat_to_[checked[k]], m) <= kFit * kFit * Norm2(m);
+            if (!again) checked[checks++] = c * nt / n;
+        }
+        if (checks < 2) return false;
         size_t best = 0;
         double best_drift = 0;  // the change in distance from the eye over the draws carried
         for (size_t s = 0; s < seeds; s++) {
@@ -1333,7 +1409,7 @@ private:
                     size_t carried = 0;
                     double drift = 0;
                     for (size_t c = 0; c < checks; c++) {
-                        const Mat4& m = mat_to_[c * nt / checks];
+                        const Mat4& m = mat_to_[checked[c]];
                         for (size_t f = 0; f < nf; f++)
                             if (Carries(move, right, mat_from_[f], m)) {
                                 carried++;
@@ -1481,6 +1557,874 @@ private:
         return true;
     }
 
+    // ---- Camera-relative interpolation ----
+    // A draw's matrix is its object's place times the camera's view and projection, multiplied together by the title.
+    // Compared as they are, a camera that turns moves every matrix in the frame, each by its own amount: which draw
+    // continues which, and whether one jumped, could not be told from the camera turning, and every fast turn of the
+    // camera look needed a rule of its own (the median's move, a camera fit per group, pieces that stay put, pieces
+    // come and gone, cuts taken together, a frame mostly gone).
+    // Here the frame's rigid moves are found first, from the draws that are one of a kind in both frames (the same
+    // mesh, or the only draw with its key): two draws that stay put in one frame of reference, the ground under the
+    // camera or the parts of one aircraft, have new matrix = old matrix * move with the same move, whatever their
+    // places. Each move that two or more such draws agree on is a frame of reference (Ref). Then:
+    // - copies of one mesh (tiles, missiles on their pylons) pair with the one a move carries exactly onto them, else
+    //   the nearest in the frame of reference the group moved least in;
+    // - a pair continues when its matrix does not jump in some frame of reference: the screen's (the matrix as it
+    //   is, what is fixed to the camera) or a Ref's, whichever it moved least in. The camera's turn is in none;
+    // - a draw with no pair stays put in its group's frame of reference: it comes into view where the camera's move
+    //   puts it, and one the new frame no longer draws (Leavers) goes on out of view;
+    // - between the frames each draw is its own motion in its frame of reference (the two matrices blended), times
+    //   the frame of reference at t: the move's part t, a turn about an axis at an even rate (the matrix's power), not
+    //   the two matrices blended, which shrinks what turns and rushes its middle;
+    // - a Ref that turns more than kTurnMost, or most of whose draws jump on the screen, is a cut: its draws are drawn
+    //   as they are, the others go on.
+    // What a draw is drawn by is decided here, once a title frame (Plan); a frame between only applies it.
+    static constexpr size_t kRefsMost = 64;    // moves weighed in a title frame
+    static constexpr size_t kSoloMost = 128;   // draws that go by their own move
+    static constexpr size_t kRefsTried = 6;    // frames of reference a group's moves are measured in
+    static constexpr double kTurnMost = 1.5;   // the most a move takes the far plane across the screen (CutMove)
+    static constexpr int kNoRef = -2, kCutRef = -3;
+    // The most a matrix moves in its frame of reference in a title frame and is still the same thing moving on (its
+    // rows' moves against their sizes, squared and summed): of 600,000 pairs in five traces all but 600 moved under a
+    // tenth of this, and those over it were the sea laid out anew and pieces of the city paired with other pieces.
+    static constexpr double kMovedMost = 0.1;
+    // A draw is taken to be in its lens's heaviest frame of reference (the scene's camera) unless it moved this many
+    // times less in another: what moves a little either way is part of the scene
+    static constexpr double kHomeFirst = 4;
+
+    static Mat4 Identity() { return {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}; }
+    static Mat4 Transposed(const Mat4& a) {
+        Mat4 m;
+        for (int i = 0; i < 4; i++)
+            for (int j = 0; j < 4; j++) m[size_t(i * 4 + j)] = a[size_t(j * 4 + i)];
+        return m;
+    }
+    static Mat4 FromFloats(const float* f) {
+        Mat4 m;
+        for (size_t i = 0; i < 16; i++) m[i] = f[i];
+        return m;
+    }
+    static bool Finite(const Mat4& a) {
+        for (double v : a)
+            if (!std::isfinite(v)) return false;
+        return true;
+    }
+    static double Trace(const Mat4& a) { return a[0] + a[5] + a[10] + a[15]; }
+    static double Det(const Mat4& m) {
+        auto d2 = [&](int a, int b, int c, int d) { return m[size_t(a)] * m[size_t(d)] - m[size_t(b)] * m[size_t(c)]; };
+        // by the first two rows' and the last two rows' 2x2 minors
+        return d2(0, 1, 4, 5) * d2(10, 11, 14, 15) - d2(0, 2, 4, 6) * d2(9, 11, 13, 15) + d2(0, 3, 4, 7) * d2(9, 10, 13, 14) +
+               d2(1, 2, 5, 6) * d2(8, 11, 12, 15) - d2(1, 3, 5, 7) * d2(8, 10, 12, 14) + d2(2, 3, 6, 7) * d2(8, 9, 12, 13);
+    }
+    // the principal square root (Denman and Beavers)
+    static bool SqrtM(const Mat4& a, Mat4& root) {
+        Mat4 y = a, z = Identity();
+        for (int i = 0; i < 24; i++) {
+            Mat4 yi, zi;
+            if (!Invert(y, yi) || !Invert(z, zi)) return false;
+            double moved = 0;
+            for (size_t k = 0; k < 16; k++) {
+                double yn = 0.5 * (y[k] + zi[k]);
+                moved += (yn - y[k]) * (yn - y[k]);
+                z[k] = 0.5 * (z[k] + yi[k]);
+                y[k] = yn;
+            }
+            if (moved <= 1e-30 * Norm2(y)) break;
+        }
+        bool ok = Finite(y) && Dist2(Mul(y, y), a) <= 1e-18 * Norm2(a);
+        root = y;  // which may be a
+        return ok;
+    }
+    static Mat4 ExpM(const Mat4& x) {
+        double n = std::sqrt(Norm2(x));
+        int halves = 0;
+        while (n > 0.25 && halves < 40) {
+            n /= 2;
+            halves++;
+        }
+        Mat4 e = Identity(), term = Identity(), small = x;
+        for (double& v : small) v = std::ldexp(v, -halves);
+        for (int k = 1; k <= 12; k++) {
+            term = Mul(term, small);
+            for (size_t i = 0; i < 16; i++) {
+                term[i] /= k;
+                e[i] += term[i];
+            }
+        }
+        while (halves--) e = Mul(e, e);
+        return e;
+    }
+    // the logarithm of a move: square roots until it is near the identity, then the series
+    static bool LogM(const Mat4& a, Mat4& log) {
+        Mat4 x = a;
+        int roots = 0;
+        const Mat4 one = Identity();
+        while (Dist2(x, one) > 0.01) {
+            if (roots++ >= 20 || !SqrtM(x, x)) return false;
+        }
+        Mat4 z = x, term;
+        for (size_t i = 0; i < 16; i++) z[i] -= one[i];
+        term = z;
+        log = z;
+        for (int k = 2; k <= 16; k++) {
+            term = Mul(term, z);
+            for (size_t i = 0; i < 16; i++) log[i] += (k % 2 ? term[i] : -term[i]) / k;
+        }
+        for (double& v : log) v = std::ldexp(v, roots);
+        return Finite(log) && Dist2(ExpM(log), a) <= 1e-12 * Norm2(a);
+    }
+
+    // Which way round a program keeps its matrix, told by the projection in it: a point's depth goes into two of the
+    // output's lanes, its depth and its w, so two of the matrix's columns are along one another in their first three
+    // (as the fixed function's world * view * projection: 1), or two of its rows (that turned over: -1). 0: neither
+    // tells (no projection, or nothing in the way).
+    static int Form(const Mat4& m) {
+        auto cross2 = [](const double* a, const double* b) {
+            double x = a[1] * b[2] - a[2] * b[1], y = a[2] * b[0] - a[0] * b[2], z = a[0] * b[1] - a[1] * b[0];
+            return x * x + y * y + z * z;
+        };
+        const double c2[3] = {m[2], m[6], m[10]}, c3[3] = {m[3], m[7], m[11]};
+        double cols = cross2(c2, c3), rows = cross2(&m[8], &m[12]);
+        if (cols <= 1e-8 * rows) return rows > 0 ? 1 : 0;
+        return rows <= 1e-8 * cols ? -1 : 0;
+    }
+    // Each draw's matrix, all one way round (object, then camera, then projection: new = old * move for whatever
+    // moves, the camera or the object): a program's four constant rows, turned over if the program keeps them so, or
+    // the fixed function's world, view and projection as one
+    void Matrices(Frame& f) {
+        f.mats.resize(f.draws.size());
+        f.has.assign(f.draws.size(), 0);
+        for (size_t i = 0; i < f.draws.size(); i++) {
+            DrawRec& d = f.draws[i];
+            Mat4& m = f.mats[i];
+            d.turned = false;
+            if (d.prog) {
+                if (d.mrow == kNoMatrix) continue;
+                m = Load(d, d.mrow);
+                if (!Finite(m)) continue;
+                int8_t& form = forms_[d.vs];  // the program's draws so far agree, more or less
+                form = int8_t(std::clamp(form + Form(m), -8, 8));
+                if (form < 0) {
+                    m = Transposed(m);
+                    d.turned = true;
+                }
+            } else {
+                if (d.rhw) continue;
+                m = Mul(Mul(FromFloats(d.xf[2].data()), FromFloats(d.xf[0].data())), FromFloats(d.xf[1].data()));
+            }
+            f.has[i] = Finite(m) && Norm2(m) > 0;
+        }
+        if (forms_.size() > 4096) forms_.clear();
+    }
+    // how far b's rows are from a's, each against its own size; jump: one moved by more than half of it
+    static double Residual(const Mat4& a, const Mat4& b, bool* jump) {
+        double res = 0;
+        *jump = false;
+        for (size_t r = 0; r < 4; r++) {
+            double d = 0, ma = 0, mb = 0;
+            for (size_t i = 0; i < 4; i++) {
+                double x = a[r * 4 + i], y = b[r * 4 + i];
+                d += (y - x) * (y - x);
+                ma += x * x;
+                mb += y * y;
+            }
+            double m = std::max(ma, mb);
+            if (d > 0.25 * m && d > 1e-6) *jump = true;
+            if (m > 0) res += d / m;
+        }
+        if (res > kMovedMost) *jump = true;
+        return res;
+    }
+    static Mat4 MovedBy(const Ref& r, const Mat4& m) { return Mul(m, r.move); }
+    // The lens in a matrix (object, then camera, then projection): a point's depth z goes into the output's depth as
+    // a * z + b and into its w as z, so the matrix's third column is a times its fourth in the first three rows, and
+    // b is what is left in the last. The near plane is at -b / a, the far one at b / (1 - a). False: no perspective
+    // (the cockpit's), or nothing to tell it by.
+    static bool Lens(const Mat4& m, double* a, double* b) {
+        size_t i = 0;
+        for (size_t k = 1; k < 3; k++)
+            if (std::fabs(m[k * 4 + 3]) > std::fabs(m[i * 4 + 3])) i = k;
+        double w = m[i * 4 + 3];
+        if (!(w * w > 1e-12 * Norm2(m))) return false;
+        *a = m[i * 4 + 2] / w;
+        *b = m[14] - *a * m[15];
+        return std::isfinite(*a) && std::isfinite(*b) && *a > 1 && *b < 0;
+    }
+    // two matrices through one lens (single floats made them: the far plane is told to a part in a hundred or so)
+    static bool SameLens(double a1, double b1, double a2, double b2) {
+        return std::fabs(b1 - b2) <= 0.05 * std::max(std::fabs(b1), std::fabs(b2)) &&
+               std::fabs(a1 - a2) <= 0.2 * std::max(a1 - 1, a2 - 1);
+    }
+    // How far across the picture (its half width 1) a move takes a point straight ahead in the middle of the lens's
+    // depths (the near and far planes' geometric mean, where a scene's things are, give or take), past where it takes
+    // the far plane's middle, which only a turn moves: what the eye's own travel does. The two points are
+    // (0, 0, 1, 1) and (0, 0, a - sqrt(a (a - 1)), 1) after the projection, whatever its scales. False: one went
+    // behind the eye.
+    static constexpr double kParMost = 1.0;
+    static bool Parallax(const Mat4& d, double a, double* par) {
+        *par = 0;
+        if (!(a > 1)) return true;  // no lens known: the turn alone tells
+        const double z = a - std::sqrt(a * (a - 1));
+        double fx = d[8] + d[12], fy = d[9] + d[13], fw = d[11] + d[15];
+        double qx = z * d[8] + d[12], qy = z * d[9] + d[13], qw = z * d[11] + d[15];
+        if (!(fw > 0) || !(qw > 0)) return false;
+        *par = std::hypot(qx / qw - fx / fw, qy / qw - fy / fw);
+        return true;
+    }
+    // A move too far for one title frame: the far plane's picture, which the eye's travel does not move, goes more
+    // than kTurnMost across the screen (its half width 1) at its middle or half way to a corner (a turn, a roll, a
+    // change of lens: a replay's camera changed its zoom with its place, and by its turn alone that read as none), or
+    // the eye went elsewhere (Parallax)
+    static bool CutMove(const Mat4& d, double a, float* out = nullptr) {
+        double par = 0;
+        bool ok = !Turned(d) && Parallax(d, a, &par);
+        if (out) *out = float(ok ? par : -1);
+        return !ok || par > kParMost;
+    }
+    static bool Turned(const Mat4& d) {
+        static constexpr double kAt[5][2] = {{0, 0}, {0.5, 0.5}, {-0.5, 0.5}, {0.5, -0.5}, {-0.5, -0.5}};
+        for (const auto& p : kAt) {
+            double x = p[0] * d[0] + p[1] * d[4] + d[8] + d[12], y = p[0] * d[1] + p[1] * d[5] + d[9] + d[13];
+            double w = p[0] * d[3] + p[1] * d[7] + d[11] + d[15];
+            if (!(w > 0) || std::hypot(x / w - p[0], y / w - p[1]) > kTurnMost) return true;
+        }
+        return false;
+    }
+    // The same for a frame of reference several draws told, at those draws: how far a draw's origin goes across the
+    // picture, outright or past where the move takes the far plane behind it, whichever is less. Parallax's point is
+    // a guess at where a scene's things are, and a frame of reference may be one aircraft's: one passing a replay's
+    // camera 150 away, a twentieth of the picture a title frame, was a cut by the guess, twice as deep. Past the
+    // turn is the eye's travel when the camera made the move; an aircraft rolling where it is turns about itself,
+    // not the eye, and goes nowhere outright. False: the draw is out of view in both frames, or its origin is not
+    // between the near and far planes (the sky's is at the eye), and tells nothing.
+    static constexpr double kShiftMost = 4;  // the most one draw counts
+    static bool Shift(const Mat4& d, const Mat4& ta, const Mat4& tb, double* shift) {
+        const double wa = ta[15], wb = tb[15];
+        if (!(wa > 0) || !(wb > 0) || !(ta[14] >= 0) || !(tb[14] >= 0) || ta[14] > wa || tb[14] > wb) return false;
+        const double x = ta[12] / wa, y = ta[13] / wa, nx = tb[12] / wb, ny = tb[13] / wb;
+        auto in = [](double u, double v) { return std::fabs(u) <= 1.5 && std::fabs(v) <= 1.5; };
+        if (!in(x, y) && !in(nx, ny)) return false;
+        const double fx = x * d[0] + y * d[4] + d[8] + d[12], fy = x * d[1] + y * d[5] + d[9] + d[13];
+        const double fw = x * d[3] + y * d[7] + d[11] + d[15];
+        *shift = std::min(kShiftMost, std::hypot(nx - x, ny - y));
+        if (fw > 0) *shift = std::min(*shift, std::hypot(nx - fx / fw, ny - fy / fw));
+        return true;
+    }
+
+    // The frame's moves
+    void FindRefs() {
+        std::vector<Ref>& refs = rec_.refs;
+        refs.clear();
+        seeds_.clear();
+        const size_t na = shown_.draws.size(), nb = rec_.draws.size();
+        if (shown_.has.size() != na) Matrices(shown_);
+        seeded_a_.assign(na, 0);
+        seeded_b_.assign(nb, 0);
+        seed_of_.assign(nb, -1);
+        for (uint64_t DrawRec::*by : {&DrawRec::ident, &DrawRec::key}) {
+            uniq_.clear();
+            auto note = [&](uint64_t k, size_t side, size_t i) {
+                auto it = uniq_.try_emplace(k, std::array<int32_t, 2>{-1, -1}).first;
+                int32_t& v = it->second[side];
+                v = v == -1 ? int32_t(i) : -2;
+            };
+            for (size_t i = 0; i < na; i++)
+                if (shown_.has[i] && !seeded_a_[i]) note(shown_.draws[i].*by, 0, i);
+            for (size_t j = 0; j < nb; j++)
+                if (rec_.has[j] && !seeded_b_[j]) note(rec_.draws[j].*by, 1, j);
+            for (const auto& [k, v] : uniq_) {
+                if (v[0] < 0 || v[1] < 0) continue;
+                const DrawRec &a = shown_.draws[size_t(v[0])], &b = rec_.draws[size_t(v[1])];
+                if (a.prog != b.prog || a.mrow != b.mrow) continue;
+                seeds_.push_back({v[0], v[1]});
+                seeded_a_[size_t(v[0])] = seeded_b_[size_t(v[1])] = 1;
+            }
+        }
+        // the largest first: the ground before the small parts, each of which may move alone
+        std::sort(seeds_.begin(), seeds_.end(), [&](const auto& x, const auto& y) {
+            uint32_t cx = rec_.draws[size_t(x.second)].count, cy = rec_.draws[size_t(y.second)].count;
+            return cx != cy ? cx > cy : x.second < y.second;
+        });
+        for (const auto& [a, b] : seeds_) {
+            const Mat4 &ta = shown_.mats[size_t(a)], &tb = rec_.mats[size_t(b)];
+            const uint32_t count = rec_.draws[size_t(b)].count;
+            bool found = false;
+            seed_of_[size_t(b)] = a;
+            for (size_t r = 0; r < refs.size(); r++) {
+                Ref& ref = refs[r];
+                if (!Carries(ref.move, true, ta, tb)) continue;
+                found = true;
+                ref.members++;
+                ref.weight += count;
+                if (double sh; Shift(ref.move, ta, tb, &sh)) ref.shift += sh * count, ref.seen += count;
+            }
+            if (found) continue;
+            if (refs.size() >= kRefsMost) {  // full: the moves only one draw made go
+                size_t kept = 0;
+                for (size_t r = 0; r < refs.size(); r++)
+                    if (refs[r].members >= 2) refs[kept++] = refs[r];
+                refs.resize(kept);
+                if (refs.size() >= kRefsMost) continue;
+            }
+            Mat4 inv;
+            if (!Invert(ta, inv)) continue;
+            Ref ref;
+            ref.move = Mul(inv, tb);
+            if (!Finite(ref.move)) continue;
+            ref.members = 1;
+            ref.weight = count;
+            if (double sh; Shift(ref.move, ta, tb, &sh)) ref.shift = sh * count, ref.seen = count;
+            if (!Lens(tb, &ref.la, &ref.lb)) ref.la = ref.lb = 0;
+            refs.push_back(ref);
+        }
+        size_t kept = 0;
+        for (Ref& r : refs) {
+            if (r.members < 2 || !Invert(r.move, r.back)) continue;
+            r.still = Near(r.move, Identity());
+            if (member_par_ && r.seen > 0 && !Turned(r.move)) {
+                r.par = float(r.shift / r.seen);
+                r.cut = r.par > kParMost;
+            } else {
+                r.cut = CutMove(r.move, r.la, &r.par);
+            }
+            r.screw = screw_ && !r.still && !r.cut && LogM(r.move, r.log);
+            refs[kept++] = r;
+        }
+        refs.resize(kept);
+        std::stable_sort(refs.begin(), refs.end(), [](const Ref& x, const Ref& y) { return x.weight > y.weight; });
+        shared_ = refs.size();
+    }
+
+    // A draw that is one of a kind in both frames, and moved in no frame of reference the others tell: its own move
+    // is one, for it alone (the sea, one mesh laid out anew under each frame's camera, turns with a camera that
+    // swings 27 degrees in a title frame; drawn as the new frame has it, it lay over the ground between the frames)
+    bool OwnMove(int32_t f, int32_t t, Mat4* move) const {
+        Mat4 inv;
+        if (!Invert(shown_.mats[size_t(f)], inv)) return false;
+        *move = Mul(inv, rec_.mats[size_t(t)]);
+        double a = 0, b = 0;
+        if (!Lens(rec_.mats[size_t(t)], &a, &b)) a = 0;
+        if (!Finite(*move) || CutMove(*move, a)) return false;
+        double det = Det(*move);  // a move of the whole draw, not its size changing
+        return det > 0.8 && det < 1.25;
+    }
+    int SoloRef(int32_t f, int32_t t) {
+        Ref r;
+        if (rec_.refs.size() >= kRefsMost + kSoloMost || !OwnMove(f, t, &r.move) || !Invert(r.move, r.back)) return kNoRef;
+        r.solo = true;
+        r.members = 1;
+        r.weight = rec_.draws[size_t(t)].count;
+        r.screw = screw_ && LogM(r.move, r.log);
+        rec_.refs.push_back(r);
+        return int(rec_.refs.size()) - 1;
+    }
+
+    // The frame of reference a pair moved least in: -1 the screen's (the matrix as it is) or one of the frame's, or
+    // kCutRef when that one is a cut (what a cut carries is cut with it, though its own matrix moved little).
+    // *jump: its matrix jumps even there. The least it moved decides, jump or not: the sea is laid out anew under
+    // each frame's camera and jumps on the ground it lies on, and taken to move on the screen, where it jumped less,
+    // it rose through that ground between the frames.
+    int PickRef(const Mat4& ta, const Mat4& tb, bool* jump, double* moved = nullptr) const {
+        double best = Residual(ta, tb, jump);
+        int pick = -1;
+        if (best > 1e-14) {
+            const int home = Home(tb);
+            double cost = best * kHomeFirst;
+            for (size_t r = 0; r < shared_; r++) {
+                const Ref& ref = rec_.refs[r];
+                if (ref.still && int(r) != home) continue;
+                bool j;
+                double res = Residual(MovedBy(ref, ta), tb, &j), c = int(r) == home ? res : res * kHomeFirst;
+                if (c < cost) {
+                    cost = c;
+                    best = res;
+                    pick = int(r);
+                    *jump = j;
+                }
+                if (res <= 1e-14) break;
+            }
+        }
+        if (moved) *moved = best;
+        return pick >= 0 && rec_.refs[size_t(pick)].cut ? kCutRef : pick;
+    }
+    // the heaviest frame of reference seen through a matrix's lens that is no cut: the scene's camera; -1 for none
+    int Home(const Mat4& m) const {
+        double a, b;
+        if (Lens(m, &a, &b))
+            for (size_t r = 0; r < shared_; r++) {
+                const Ref& ref = rec_.refs[r];
+                if (!ref.cut && ref.la > 1 && SameLens(a, b, ref.la, ref.lb)) return int(r);
+            }
+        return -1;
+    }
+    // from's draw moves on to to's: its matrix in some frame of reference, the other rows its position reads as
+    // they are; the draws without a matrix as before (Continues)
+    bool ContinuesRefs(int32_t f, int32_t t) {
+        const DrawRec &a = shown_.draws[size_t(f)], &b = rec_.draws[size_t(t)];
+        if (a.prog != b.prog) return false;
+        if (!shown_.has[size_t(f)] || !rec_.has[size_t(t)]) return Continues(a, b);
+        if (a.mrow != b.mrow) return false;
+        if (b.prog && b.pos)
+            for (size_t r = 0; r < 192; r++) {
+                uint8_t lanes = (*b.pos)[r];
+                if (lanes && (r < b.mrow || r >= size_t(b.mrow) + 4) && Jumps(a.vsc[r].data(), b.vsc[r].data(), lanes))
+                    return false;
+            }
+        bool jump;
+        int ref = PickRef(shown_.mats[size_t(f)], rec_.mats[size_t(t)], &jump);
+        if (ref == kCutRef) {
+            cut_to_[size_t(t)] = 1;
+            return false;
+        }
+        if (!jump) return true;
+        // one of a kind: the same draw, though it jumped (Plans)
+        if (seed_of_[size_t(t)] == f) place_[size_t(t)] = f;
+        return false;
+    }
+
+    void RoundRefs(uint64_t DrawRec::*by, std::vector<char>& taken) {
+        for (auto& [k, g] : groups_) {
+            g.first.clear();
+            g.second.clear();
+        }
+        for (size_t i = 0; i < shown_.draws.size(); i++)
+            if (!taken[i]) groups_[shown_.draws[i].*by].first.push_back(int32_t(i));
+        for (size_t i = 0; i < rec_.draws.size(); i++)
+            if (rec_.draws[i].match < 0 && !cut_to_[i]) groups_[rec_.draws[i].*by].second.push_back(int32_t(i));
+        for (auto& [k, g] : groups_) PairRefs(g.first, g.second, taken);
+        if (groups_.size() > 4096) groups_.clear();  // keys come and go with the scene
+    }
+
+    // to's draws continue from's: first those a move carries exactly onto one another, then the nearest in the frame
+    // of reference the group moved least in
+    void PairRefs(const std::vector<int32_t>& from, const std::vector<int32_t>& to, std::vector<char>& taken) {
+        if (from.empty() || to.empty()) return;
+        auto take = [&](int32_t f, int32_t t) {
+            rec_.draws[size_t(t)].match = f;
+            taken[size_t(f)] = 1;
+        };
+        const size_t nf = from.size(), nt = to.size();
+        if (nf == 1 && nt == 1) {
+            if (ContinuesRefs(from[0], to[0])) take(from[0], to[0]);
+            return;
+        }
+        // a crowd (the puffs of many trails) pairs in its order: weighing every pair costs the product of the counts
+        if (nf * nt > kNearest) {
+            for (size_t i = 0, j = 0; i < nt && j < nf; i++)
+                if (ContinuesRefs(from[j], to[i])) take(from[j++], to[i]);
+            return;
+        }
+        bool mats = true;
+        for (int32_t f : from) mats = mats && shown_.has[size_t(f)];
+        for (int32_t t : to) mats = mats && rec_.has[size_t(t)];
+        if (!mats) {
+            Pair(from, to, taken);  // by their rows
+            return;
+        }
+        mat_from_.resize(nf);
+        mat_to_.resize(nt);
+        norm_to_.resize(nt);
+        for (size_t i = 0; i < nf; i++) mat_from_[i] = shown_.mats[size_t(from[i])];
+        for (size_t j = 0; j < nt; j++) {
+            mat_to_[j] = rec_.mats[size_t(to[j])];
+            norm_to_[j] = Norm2(mat_to_[j]);
+        }
+        // the rows the position reads outside the matrix, where they vary: a tile's place in its grid tells apart
+        // tiles with one matrix
+        const DrawRec& first = shown_.draws[size_t(from[0])];
+        rows_.clear();
+        row_lanes_.clear();
+        if (first.prog && first.pos)
+            for (size_t r = 0; r < 192; r++) {
+                uint8_t lanes = (*first.pos)[r];
+                if (!lanes || (r >= first.mrow && r < size_t(first.mrow) + 4)) continue;
+                const float* a = first.vsc[r].data();
+                auto differs = [&](const DrawRec& d) {
+                    for (int i = 0; i < 4; i++)
+                        if ((lanes & (8 >> i)) && std::memcmp(&a[i], &d.vsc[r][size_t(i)], 4)) return true;
+                    return false;
+                };
+                bool varies = false;
+                for (int32_t i : from) varies = varies || differs(shown_.draws[size_t(i)]);
+                for (int32_t i : to) varies = varies || differs(rec_.draws[size_t(i)]);
+                if (varies) {
+                    rows_.push_back(r);
+                    row_lanes_.push_back(lanes);
+                }
+            }
+        auto other = [&](size_t i, size_t j) {
+            double sum = 0;
+            for (size_t k = 0; k < rows_.size(); k++) {
+                const float* x = rec_.draws[size_t(to[j])].vsc[rows_[k]].data();
+                const float* y = shown_.draws[size_t(from[i])].vsc[rows_[k]].data();
+                for (int l = 0; l < 4; l++)
+                    if ((row_lanes_[k] & (8 >> l)) && std::isfinite(x[l]) && std::isfinite(y[l]))
+                        sum += (double(x[l]) - double(y[l])) * (double(x[l]) - double(y[l]));
+            }
+            return sum;
+        };
+        // carried exactly by one of the frame's moves, else by the group's own (the parts of an aircraft no draw of
+        // its own told the move of)
+        const double none = std::numeric_limits<double>::infinity();
+        exact_.assign(nf * nt, none);
+        moved_.resize(nf);
+        bool any = false;
+        auto carry = [&](const Mat4& move, bool right) {
+            for (size_t i = 0; i < nf; i++) moved_[i] = right ? Mul(mat_from_[i], move) : Mul(move, mat_from_[i]);
+            for (size_t i = 0; i < nf; i++)
+                for (size_t j = 0; j < nt; j++) {
+                    double e = Dist2(moved_[i], mat_to_[j]);
+                    if (e <= kFit * kFit * norm_to_[j] && e < exact_[i * nt + j]) {
+                        exact_[i * nt + j] = e;
+                        any = true;
+                    }
+                }
+        };
+        for (size_t r = 0; r < shared_; r++) carry(rec_.refs[r].move, true);
+        if (!any) {
+            inv_ok_.resize(nf);
+            inv_from_.resize(nf);
+            eye_from_.resize(nf);
+            for (size_t i = 0; i < nf; i++) {
+                inv_ok_[i] = Invert(mat_from_[i], inv_from_[i]);
+                eye_from_[i] = EyeDistance(mat_from_[i]);
+            }
+            if (FitCamera()) carry(move_, move_right_);
+        }
+        // the others: nearest in the frame of reference the group moved least in, the screen's first
+        double least = none;
+        auto weigh = [&](auto&& dist) {
+            tmp_.resize(nf * nt);
+            double total = 0;
+            for (size_t j = 0; j < nt; j++) {
+                double nearest = none;
+                for (size_t i = 0; i < nf; i++) nearest = std::min(nearest, tmp_[i * nt + j] = dist(i, j));
+                total += nearest;
+            }
+            if (total < least) {
+                least = total;
+                cost_.swap(tmp_);
+            }
+        };
+        weigh([&](size_t i, size_t j) { return Dist2(mat_from_[i], mat_to_[j]); });
+        size_t tried = 0;
+        for (size_t k = 0; k < shared_; k++) {
+            const Ref& r = rec_.refs[k];
+            if (r.cut || r.still) continue;
+            if (tried++ >= kRefsTried) break;
+            for (size_t i = 0; i < nf; i++) moved_[i] = MovedBy(r, mat_from_[i]);
+            weigh([&](size_t i, size_t j) { return Dist2(moved_[i], mat_to_[j]); });
+        }
+        // as many as before: they moved together by about their median's move (two flames on one aircraft), which
+        // one draw gone and another come does not shift
+        if (nf == nt) {
+            Mat4 shift;
+            for (size_t k = 0; k < 16; k++) {
+                lane_to_.clear();
+                lane_from_.clear();
+                for (const Mat4& m : mat_to_) lane_to_.push_back(m[k]);
+                for (const Mat4& m : mat_from_) lane_from_.push_back(m[k]);
+                size_t h = nf / 2;
+                std::nth_element(lane_to_.begin(), lane_to_.begin() + ptrdiff_t(h), lane_to_.end());
+                std::nth_element(lane_from_.begin(), lane_from_.begin() + ptrdiff_t(h), lane_from_.end());
+                shift[k] = lane_to_[h] - lane_from_[h];
+            }
+            for (size_t i = 0; i < nf; i++)
+                for (size_t k = 0; k < 16; k++) moved_[i][k] = mat_from_[i][k] + shift[k];
+            weigh([&](size_t i, size_t j) { return Dist2(moved_[i], mat_to_[j]); });
+        }
+        pairs_.clear();
+        for (size_t j = 0; j < nt; j++)
+            for (size_t i = 0; i < nf; i++) {
+                double o = rows_.empty() ? 0.0 : other(i, j);
+                if (exact_[i * nt + j] != none) pairs_.push_back({0, exact_[i * nt + j] + o, to[j], from[i]});
+                else pairs_.push_back({1, cost_[i * nt + j] + o, to[j], from[i]});
+            }
+        std::stable_sort(pairs_.begin(), pairs_.end(),
+                         [](const Cand& x, const Cand& y) { return x.tier != y.tier ? x.tier < y.tier : x.d < y.d; });
+        // A draw a cut carries is cut with it, whatever else it could pair with: an aircraft passing a replay's
+        // camera had its own move taken for a cut, and its left parts then went on from its right ones, the nearest
+        // left over.
+        for (const Cand& c : pairs_) {
+            if (rec_.draws[size_t(c.t)].match >= 0 || taken[size_t(c.f)] || cut_to_[size_t(c.t)]) continue;
+            if (ContinuesRefs(c.f, c.t)) take(c.f, c.t);
+        }
+    }
+
+    // the frame of reference of the draws like this one that are paired, by their primitives: the same loose key,
+    // else the same program, else the heaviest seen through the same lens (the scene's camera: the sea is one mesh
+    // laid out anew on a grid under the camera, like no other draw); -1 for the screen's or none
+    int VoteRef(const DrawRec& d, const Mat4& m) const {
+        const size_t n = rec_.refs.size();
+        for (int by = 0; by < (d.prog ? 2 : 1); by++) {
+            tally_.assign(n + 1, 0);
+            bool any = false;
+            for (const Vote& v : votes_)
+                if (by == 0 ? v.loose == d.loose : v.vs == d.vs) {
+                    tally_[size_t(v.ref + 1)] += v.weight;
+                    any = true;
+                }
+            if (any) return int(std::max_element(tally_.begin(), tally_.end()) - tally_.begin()) - 1;
+        }
+        return Home(m);
+    }
+
+    // What each draw is drawn by between the frames, and the frame before's draws that go on out of view
+    void Plans(std::vector<char>& taken) {
+        const size_t n = rec_.draws.size();
+        rec_.plans.assign(n, Plan{});
+        rec_.from.clear();
+        rec_.rows.clear();
+        leavers_.clear();
+        votes_.clear();
+        for (size_t j = 0; j < n; j++) {
+            DrawRec& d = rec_.draws[j];
+            if (d.match < 0) continue;
+            Plan& p = rec_.plans[j];
+            const size_t m = size_t(d.match);
+            if (!rec_.has[j] || !shown_.has[m]) {
+                p.kind = Plan::kRows;
+                continue;
+            }
+            const DrawRec& a = shown_.draws[m];
+            double moved = 0;
+            bool jump;
+            int ref = PickRef(shown_.mats[m], rec_.mats[j], &jump, &moved);
+            if (log_match_ && ref >= -1 && !jump) {
+                int bin = moved <= 0 ? 0 : std::clamp(int(std::floor(std::log10(moved))) + 9, 0, 9);
+                moved_hist_[size_t(bin)]++;
+                if (moved > 0.02 && match_no_ >= dump_from_ && match_no_ <= dump_to_)
+                    LOGR("  d%zu moved %.3g in ref %d", j, moved, ref);
+            }
+            if (ref >= -1 && jump) {
+                if (seed_of_[j] == d.match) place_[j] = d.match;
+                ref = kNoRef;
+            }
+            if (ref < -1) {
+                taken[m] = 0;
+                d.match = -1;
+                continue;
+            }
+            p.kind = Plan::kMatrix;
+            p.fixed = !d.prog;
+            p.ref = int16_t(ref);
+            p.from = uint32_t(rec_.from.size());
+            rec_.from.push_back(ref < 0 ? shown_.mats[m] : MovedBy(rec_.refs[size_t(ref)], shown_.mats[m]));
+            if (ref >= 0) rec_.refs[size_t(ref)].used = true;
+            p.rows = uint32_t(rec_.rows.size());
+            auto keep = [&](size_t row, const float* v) {
+                RowFrom& rf = rec_.rows.emplace_back();
+                rf.row = uint16_t(row);
+                std::memcpy(rf.v, v, 16);
+            };
+            if (d.prog) {
+                // the other constants: those the position reads move with it, the rest unless they jump (a row
+                // that moves on as it did the frame before does not)
+                const DrawRec* older = a.match >= 0 && size_t(a.match) < before_.size() ? &before_[size_t(a.match)] : nullptr;
+                for (size_t r = 0; r < 192; r++) {
+                    if (r >= d.mrow && r < size_t(d.mrow) + 4) continue;
+                    if (std::memcmp(a.vsc[r].data(), d.vsc[r].data(), 16) == 0) continue;
+                    if (!(*d.pos)[r] && Jumped(older ? older->vsc[r].data() : nullptr, a.vsc[r].data(), d.vsc[r].data()))
+                        continue;
+                    keep(r, a.vsc[r].data());
+                }
+            } else {
+                for (size_t x = 0; x < 2; x++)  // the view and the projection
+                    for (size_t r = 0; r < 4; r++)
+                        if (std::memcmp(&a.xf[x][r * 4], &d.xf[x][r * 4], 16)) keep(192 + x * 4 + r, &a.xf[x][r * 4]);
+            }
+            p.rows_n = uint32_t(rec_.rows.size()) - p.rows;
+            if (ref < int(shared_)) votes_.push_back({d.loose, d.vs, ref, d.count});
+        }
+        // A draw with no pair stays put in its group's frame of reference: come into view, it is drawn from where
+        // the move puts it, not where the new frame has it, ahead of the rest by the camera's move
+        for (size_t j = 0; j < n; j++) {
+            const DrawRec& d = rec_.draws[j];
+            if (d.match >= 0 || !rec_.has[j] || cut_to_[j]) continue;
+            // The same draw as one before, which jumped: in a frame of reference, it is drawn where the new frame has
+            // it there, and the old one where it was (below): the sea is laid out anew under each frame's camera, and
+            // between two frames of a camera swinging the new one alone left a wedge of the view bare. In none, it goes
+            // by its own move, if it has one.
+            int ref = VoteRef(d, rec_.mats[j]);
+            if (ref < 0 && place_[j] >= 0) {
+                ref = SoloRef(place_[j], int32_t(j));
+                if (ref >= 0) replaced_[size_t(place_[j])] = 1;
+            }
+            if (ref < 0) continue;
+            Plan& p = rec_.plans[j];
+            p.kind = Plan::kMatrix;
+            p.fixed = !d.prog;
+            p.still = true;
+            p.ref = int16_t(ref);
+            rec_.refs[size_t(ref)].used = true;
+        }
+        // and one the new frame does not draw goes on out of view (ShowLeavers), drawn before the new frame's first
+        // draw in a frame of reference, into its targets
+        leave_at_ = kNoRow;
+        for (size_t j = 0; j < n && leave_at_ == kNoRow; j++)
+            if (rec_.plans[j].kind == Plan::kMatrix && rec_.plans[j].ref >= 0 && rec_.draws[j].prog) leave_at_ = j;
+        if (leave_at_ != kNoRow && leavers_on_)
+            for (size_t i = 0; i < taken.size(); i++) {
+                const DrawRec& a = shown_.draws[i];
+                if (taken[i] || replaced_[i] || !shown_.has[i] || !a.prog) continue;
+                int ref = VoteRef(a, shown_.mats[i]);
+                if (ref < 0) continue;
+                Leaver& l = leavers_.emplace_back();
+                l.i = i;
+                l.fwd = MovedBy(rec_.refs[size_t(ref)], shown_.mats[i]);
+                l.ref = ref;
+                l.mrow = a.mrow;
+                l.turned = a.turned;
+                rec_.refs[size_t(ref)].used = true;
+            }
+        rec_.cut = false;
+    }
+
+    void MatchRefs() {
+        if (log_match_ && !match_no_) {
+            char v[64];
+            DWORD n = GetEnvironmentVariableA("XBE_INTERP_DUMP", v, sizeof(v));
+            unsigned long long a = 0, b = 0;
+            if (n && n < sizeof(v) && std::sscanf(v, "%llu,%llu", &a, &b) == 2) dump_from_ = a, dump_to_ = b;
+        }
+        FindRefs();
+        std::vector<char> taken(shown_.draws.size());
+        cut_to_.assign(rec_.draws.size(), 0);
+        place_.assign(rec_.draws.size(), -1);
+        replaced_.assign(shown_.draws.size(), 0);
+        RoundRefs(&DrawRec::ident, taken);
+        RoundRefs(&DrawRec::key, taken);
+        RoundRefs(&DrawRec::loose, taken);
+        bool gone = gone_cut_ && MostlyGone(taken);
+        Plans(taken);
+        if (gone) rec_.cut = true;
+        if (log_match_) LogMatch(taken);
+        match_no_++;
+    }
+
+    void LogMatch(const std::vector<char>& taken) const {
+        size_t kinds[3] = {}, refd = 0, arrived = 0, pairs = 0, left = 0;
+        for (size_t j = 0; j < rec_.plans.size(); j++) {
+            const Plan& p = rec_.plans[j];
+            kinds[p.kind]++;
+            refd += p.kind == Plan::kMatrix && p.ref >= 0;
+            arrived += p.kind == Plan::kMatrix && p.still;
+            pairs += rec_.draws[j].match >= 0;
+        }
+        for (char t : taken) left += !t;
+        char top[400] = "none";
+        size_t at = 0;
+        for (size_t i = 0; i < shared_ && i < 5 && at < sizeof(top) - 90; i++) {
+            const Ref& r = rec_.refs[i];
+            double c = std::clamp((Trace(r.move) - 2) / 2, -1.0, 1.0);
+            at += size_t(std::snprintf(top + at, sizeof(top) - at, "[%u draws %llu prims, %.2f deg par %.3f%s%s%s%s] ", r.members,
+                                       (unsigned long long)r.weight, std::acos(c) * 57.29577951, double(r.par), r.cut ? " cut" : "",
+                                       r.screw ? " screw" : "", r.still ? " still" : "", r.used ? " used" : ""));
+        }
+        LOGR("interp match %llu: %zu draws, %zu paired, %zu of before left; as is %zu rows %zu matrix %zu (in a ref %zu, "
+             "placed %zu); leavers %zu; refs %zu, first %s%s",
+             (unsigned long long)match_no_, rec_.plans.size(), pairs, left, kinds[0], kinds[1], kinds[2], refd, arrived,
+             leavers_.size(), shared_, top, rec_.cut ? "; frame cut" : "");
+        if (rec_.refs.size() > shared_) LOGR("  and %zu draws by their own move", rec_.refs.size() - shared_);
+        if (match_no_ % 250 == 249)
+            LOGR("interp moved (decades from <1e-9 to >=1): %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu",
+                 (unsigned long long)moved_hist_[0], (unsigned long long)moved_hist_[1], (unsigned long long)moved_hist_[2],
+                 (unsigned long long)moved_hist_[3], (unsigned long long)moved_hist_[4], (unsigned long long)moved_hist_[5],
+                 (unsigned long long)moved_hist_[6], (unsigned long long)moved_hist_[7], (unsigned long long)moved_hist_[8],
+                 (unsigned long long)moved_hist_[9]);
+        if (match_no_ < dump_from_ || match_no_ > dump_to_) return;
+        for (size_t i = 0; i < rec_.refs.size() && i < 5; i++) {
+            const Mat4& m = rec_.refs[i].move;
+            LOGR("  ref %zu move %.17g %.17g %.17g %.17g %.17g %.17g %.17g %.17g %.17g %.17g %.17g %.17g %.17g %.17g %.17g %.17g", i,
+                 m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], m[12], m[13], m[14], m[15]);
+        }
+        for (size_t j = 0; j < rec_.draws.size(); j++) {
+            const DrawRec& d = rec_.draws[j];
+            const Plan& p = rec_.plans[j];
+            bool jump = false;
+            double res = -1;
+            if (d.match >= 0 && rec_.has[j] && shown_.has[size_t(d.match)])
+                res = Residual(shown_.mats[size_t(d.match)], rec_.mats[j], &jump);
+            const Mat4& m = rec_.mats[j];
+            // how far across the picture (half width 1) the draw's origin goes in its frame of reference
+            double went = -1;
+            if (p.kind == Plan::kMatrix && d.match >= 0 && !p.still) {
+                const Mat4& f = rec_.from[p.from];
+                if (std::fabs(m[15]) > 1e-6 && std::fabs(f[15]) > 1e-6)
+                    went = std::hypot(m[12] / m[15] - f[12] / f[15], m[13] / m[15] - f[13] / f[15]);
+            }
+            LOGR("  d%zu %s vs %08x n %u mrow %d has %d match %d kind %d ref %d%s direct %.3g%s | %.4g %.4g %.4g %.4g / %.4g %.4g %.4g %.4g"
+                 " id %04x key %04x loose %04x went %.3g",
+                 j, d.prog ? "prog" : d.rhw ? "rhw" : "ff", unsigned(d.vs), d.count, d.mrow == kNoMatrix ? -1 : int(d.mrow),
+                 int(rec_.has[j]), d.match, int(p.kind), int(p.ref), p.still ? " still" : "", res, jump ? " jump" : "",
+                 m[0], m[1], m[2], m[3], m[12], m[13], m[14], m[15], unsigned(d.ident & 0xffff), unsigned(d.key & 0xffff),
+                 unsigned(d.loose & 0xffff), went);
+        }
+        for (size_t i = 0; i < taken.size(); i++)
+            if (!taken[i]) {
+                const DrawRec& d = shown_.draws[i];
+                LOGR("  left: before's d%zu %s vs %08x n %u", i, d.prog ? "prog" : d.rhw ? "rhw" : "ff", unsigned(d.vs), d.count);
+            }
+    }
+
+    // a frame of reference at t between the frames, as the new frame's draws see it: the move's part still to come,
+    // taken back
+    Mat4 RefAt(const Ref& r, float t) const {
+        if (r.still) return Identity();
+        if (r.screw) {
+            Mat4 part = r.log;
+            for (double& v : part) v *= double(t) - 1.0;
+            return ExpM(part);
+        }
+        Mat4 m = Identity();
+        for (size_t k = 0; k < 16; k++) m[k] = r.back[k] + (m[k] - r.back[k]) * double(t);
+        return m;
+    }
+
+    // a draw by its Plan: its matrix between the two it has in its frame of reference, times that at t
+    void DrawPlanned(State& s, const Cmd& c, const uint8_t* indices, const Plan& p, size_t di, float t) {
+        const DrawRec& d = shown_.draws[di];
+        Mat4 m = shown_.mats[di];
+        if (!p.still) {
+            const Mat4& f = shown_.from[p.from];
+            for (size_t k = 0; k < 16; k++) m[k] = f[k] + (m[k] - f[k]) * double(t);
+        }
+        if (p.ref >= 0) {
+            m = Mul(m, cams_[size_t(p.ref)]);
+        }
+        const RowFrom* rows = shown_.rows.data() + p.rows;
+        if (p.fixed) {
+            std::array<std::array<float, 16>, 3> xf;
+            for (int i = 0; i < 3; i++) xf[size_t(i)] = s.transforms[kXf[i]];
+            for (uint32_t k = 0; k < p.rows_n; k++) {
+                float* now = &s.transforms[kXf[(rows[k].row - 192) / 4]][size_t((rows[k].row - 192) % 4) * 4];
+                for (int i = 0; i < 4; i++) now[i] = rows[k].v[i] + (now[i] - rows[k].v[i]) * t;
+            }
+            // the world that gives the matrix through the view and projection between
+            Mat4 vp = Mul(FromFloats(s.transforms[kXf[0]].data()), FromFloats(s.transforms[kXf[1]].data())), inv;
+            if (Invert(vp, inv)) {
+                Mat4 w = Mul(m, inv);
+                for (size_t k = 0; k < 16; k++) s.transforms[kXf[2]][k] = float(w[k]);
+            }
+            inner_->Draw(s, c.a, c.b, c.c, indices);
+            for (int i = 0; i < 3; i++) s.transforms[kXf[i]] = xf[size_t(i)];
+            return;
+        }
+        saved_.resize(4 + p.rows_n);
+        for (size_t r = 0; r < 4; r++) {
+            saved_[r] = s.vsc[d.mrow + r];
+            for (size_t i = 0; i < 4; i++) s.vsc[d.mrow + r][i] = float(d.turned ? m[i * 4 + r] : m[r * 4 + i]);
+        }
+        for (uint32_t k = 0; k < p.rows_n; k++) {
+            std::array<float, 4>& now = s.vsc[rows[k].row];
+            saved_[4 + k] = now;
+            for (size_t i = 0; i < 4; i++) now[i] = rows[k].v[i] + (now[i] - rows[k].v[i]) * t;
+        }
+        inner_->Draw(s, c.a, c.b, c.c, indices);
+        for (size_t r = 0; r < 4; r++) s.vsc[d.mrow + r] = saved_[r];
+        for (uint32_t k = 0; k < p.rows_n; k++) s.vsc[rows[k].row] = saved_[4 + k];
+    }
+
     // the newest whole frame drawn again where the display is between it and the frame before, and shown
     void Show() {
         using namespace std::chrono;
@@ -1535,6 +2479,14 @@ private:
 
     // shown_ drawn again with its draws' transforms at t between before_'s (0) and its own (1)
     void ShowAt(float t) {
+        struct Timer {
+            Threaded* self;
+            Clock::time_point t0 = Clock::now();
+            ~Timer() {
+                self->cost_show_ += std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
+                self->cost_shows_++;
+            }
+        } timer{this};
         stats_now_.shows++;
         State& s = replay_;
         s = shown_.start;
@@ -1542,6 +2494,12 @@ private:
         std::array<std::array<float, 16>, 3> xf;
         inner_->SetReplay(true);
         size_t di = 0;
+        const bool planned = !shown_.plans.empty();
+        if (planned && t < 1.0f && !shown_.cut) {
+            cams_.resize(shown_.refs.size());
+            for (size_t r = 0; r < cams_.size(); r++)
+                if (shown_.refs[r].used) cams_[r] = RefAt(shown_.refs[r], t);
+        }
         for (const Cmd& c : shown_.cmds) {
             const uint8_t* data = shown_.bytes.data() + c.data;
             switch (c.op) {
@@ -1557,6 +2515,18 @@ private:
                     const uint8_t* indices = c.d ? data : nullptr;
                     stats_now_.draws++;
                     if (d.match >= 0) stats_now_.paired++;
+                    if (planned) {
+                        const Plan& p = shown_.plans[di - 1];
+                        if (p.kind == Plan::kMatrix && t < 1.0f && !shown_.cut) {
+                            stats_now_.blended++;
+                            DrawPlanned(s, c, indices, p, di - 1, t);
+                            break;
+                        }
+                        if (p.kind != Plan::kRows) {
+                            inner_->Draw(s, c.a, c.b, c.c, indices);
+                            break;
+                        }
+                    }
                     if (d.match >= 0 && t < 1.0f && !shown_.cut) {
                         vsc = s.vsc;
                         for (int i = 0; i < 3; i++) xf[i] = s.transforms[kXf[i]];
@@ -2205,9 +3175,47 @@ private:
     struct Leaver {
         size_t i;  // held_'s draw
         Mat4 fwd;  // its matrix row moved on by the camera's move
+        int ref = -1;       // camera-relative: its frame of reference (shown_.refs)
+        uint16_t mrow = 0;  // and its matrix's row
+        bool turned = false;
     };
     std::vector<Leaver> leavers_;
     std::unordered_set<uint64_t> meshes_;  // Leavers': the new frame's draws by ident
+    // camera-relative interpolation
+    static bool EnvIs(const char* name, char c) {
+        char v[8];
+        DWORD n = GetEnvironmentVariableA(name, v, sizeof(v));
+        return n && n < sizeof(v) && v[0] == c;
+    }
+    bool legacy_match_ = EnvIs("XBE_INTERP_LEGACY", '1');  // the matching before it, for comparison
+    bool screw_ = !EnvIs("XBE_INTERP_SCREW", '0');         // 0: frames of reference blended, not turned
+    bool leavers_on_ = !EnvIs("XBE_INTERP_LEAVERS", '0');
+    bool gone_cut_ = EnvIs("XBE_INTERP_GONE", '1');        // a frame mostly gone is a cut, as before
+    bool member_par_ = !EnvIs("XBE_INTERP_MEMBERPAR", '0');  // a frame of reference's parallax at its own draws
+    bool log_match_ = EnvIs("XBE_INTERP_LOG", '1');
+    uint64_t dump_from_ = ~0ull, dump_to_ = 0;  // XBE_INTERP_DUMP=a,b: each draw of these matches, with the log
+    uint64_t match_no_ = 0;
+    std::unordered_map<uint64_t, int8_t> forms_;  // Matrices': which way round each program keeps its matrix
+    std::unordered_map<uint64_t, std::array<int32_t, 2>> uniq_;  // FindRefs': a key's one draw in each frame
+    std::vector<std::pair<int32_t, int32_t>> seeds_;
+    std::vector<char> seeded_a_, seeded_b_, cut_to_;  // cut_to_: the new frame's draws a cut Ref carries
+    std::vector<int32_t> seed_of_;  // the new frame's draws that are one of a kind in both frames: the old frame's
+    std::vector<int32_t> place_;    // and of those, the ones that jumped: the old frame's draw again
+    std::vector<char> replaced_;    // the old frame's draws those were: not gone
+    size_t shared_ = 0;             // rec_.refs: those before it are shared, the rest one draw's own
+    std::array<uint64_t, 10> moved_hist_{};  // XBE_INTERP_LOG: how far the paired draws moved in their frames of reference
+    double cost_match_ = 0, cost_match_most_ = 0, cost_show_ = 0;  // XBE_INTERP_LOG: microseconds
+    uint64_t cost_matches_ = 0, cost_shows_ = 0;
+    std::vector<Mat4> moved_, cams_;
+    std::vector<double> exact_, cost_, tmp_, norm_to_;
+    struct Vote {
+        uint64_t loose, vs;
+        int ref;
+        uint64_t weight;
+    };
+    std::vector<Vote> votes_;
+    mutable std::vector<uint64_t> tally_;
+    std::vector<std::array<float, 4>> saved_;
     std::vector<int32_t> taker_;           // Leavers': the new frame's draw each of the frame before's went on in
     size_t leave_row_ = 0, leave_at_ = 0;  // the camera's matrix row; shown_'s draw they are drawn before
     State replay_, leave_state_;
