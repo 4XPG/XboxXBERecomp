@@ -99,7 +99,7 @@ struct Settings {
     std::array<std::array<uint16_t, 2>, kControls> keys = DefaultKeys();
     // and the physical pad input that drives each button control on a controller (identity unless bound otherwise)
     std::array<uint32_t, 16> pad_map = DefaultPadMap();
-    bool trace_ring = false;  // GPU traces: the last 30 s kept in memory from the start, F7 saves them
+    bool trace_ring = false;  // GPU traces: the last 30 s kept in memory from the start, F5 saves them
 };
 
 Settings& Get();

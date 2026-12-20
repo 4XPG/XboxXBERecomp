@@ -566,7 +566,7 @@ private:
     }
 
     void SetInterp(bool on) {
-        // only a backend that replays frames shows in-between ones (D3D12); the others present the title's frames
+        // only a backend that replays frames shows in-between ones; one that does not presents the title's frames
         // as they are, or the replay's redraw would land on the next presented frame
         on = on && inner_->Interpolates();
         if (on == interpolate_ && interp_sent_) return;
@@ -796,13 +796,6 @@ private:
     void KeepFrame(const Surface& front) {
         rec_.front = front;
         rec_.at = Clock::now();
-        if (shown_.at != Clock::time_point{}) {
-            double gap = std::chrono::duration<double, std::milli>(rec_.at - shown_.at).count();
-            Stats& st = StatsNow(rec_.at);
-            st.frames++;
-            st.gap_min = std::min(st.gap_min, gap);
-            st.gap_max = std::max(st.gap_max, gap);
-        }
         auto t0 = Clock::now();
         Matrices(rec_);
         if (legacy_match_) Match();
@@ -2443,7 +2436,6 @@ private:
                 next_show_ = now + kBehindRetry;
                 return;
             }
-            StatsNow(now).skipped++;
             if (trace::Recording()) {
                 uint64_t ns = Ns(trace_t0_);
                 trace::Emit(trace::kSkip, &ns, 8);
@@ -2454,10 +2446,7 @@ private:
         skip_streak_ = 0;
         float t = std::clamp(duration<float>(now - shown_.at).count() * float(console), 0.0f, 1.0f);
         ShowAt(t);
-        Stats& st = StatsNow(now);
         double ms = duration<double, std::milli>(Clock::now() - now).count();
-        st.show_ms += ms;
-        st.show_ms_max = std::max(st.show_ms_max, ms);
         if (trace::Recording()) {
             trace::Mark(-1);
             uint64_t ns = Ns(trace_t0_);
@@ -2487,7 +2476,6 @@ private:
                 self->cost_shows_++;
             }
         } timer{this};
-        stats_now_.shows++;
         State& s = replay_;
         s = shown_.start;
         std::array<std::array<float, 4>, 192> vsc;
@@ -2513,12 +2501,9 @@ private:
                     const DrawRec& d = shown_.draws[di++];
                     s.simple[kMCountEnable >> 2] = 0;
                     const uint8_t* indices = c.d ? data : nullptr;
-                    stats_now_.draws++;
-                    if (d.match >= 0) stats_now_.paired++;
                     if (planned) {
                         const Plan& p = shown_.plans[di - 1];
                         if (p.kind == Plan::kMatrix && t < 1.0f && !shown_.cut) {
-                            stats_now_.blended++;
                             DrawPlanned(s, c, indices, p, di - 1, t);
                             break;
                         }
@@ -2534,7 +2519,7 @@ private:
                         const DrawRec* older = from.match >= 0 && size_t(from.match) < older_.size()
                                                    ? &older_[size_t(from.match)]
                                                    : nullptr;
-                        stats_now_.blended += Blend(s, d, from, older, t);
+                        Blend(s, d, from, older, t);
                         inner_->Draw(s, c.a, c.b, c.c, indices);
                         s.vsc = vsc;
                         for (int i = 0; i < 3; i++) s.transforms[kXf[i]] = xf[i];
@@ -2554,7 +2539,6 @@ private:
 
     // GPU traces (gpu/trace.h), the render thread's: recorded from a present on
     void AtPresent() {
-        if (uint32_t what = g_reset.exchange(0)) Reset(what);
         bool toggle = trace::g_toggle.exchange(false);
         bool ring_toggle = trace::g_ring_toggle.exchange(false), save = trace::g_ring_save.exchange(false);
         auto now = Clock::now();
@@ -2570,8 +2554,8 @@ private:
         // F4's recording
         if (trace::Recording() && !trace_ring_) {
             if (save) {
-                LOGR("trace: F7 saves the rolling buffer, which is off while F4 records");
-                app::Notify(app::NoticeKind::Failed, "F7: the rolling buffer is off while F4 records");
+                LOGR("trace: F5 saves the rolling buffer, which is off while F4 records");
+                app::Notify(app::NoticeKind::Failed, "F5: the rolling buffer is off while F4 records");
             }
             const char* why = toggle ? nullptr
                               : now - trace_t0_ > std::chrono::seconds(kTraceSeconds) ? "30 s"
@@ -2596,20 +2580,22 @@ private:
         if (!trace::Recording()) {
             if (ring_want_) StartTrace(true);
             else if (save) {
-                LOGR("trace: F7 saves the rolling buffer, which is off: Ctrl+F7 turns it on");
-                app::Notify(app::NoticeKind::Failed, "F7: the rolling buffer is off (Ctrl+F7 turns it on)");
+                LOGR("trace: F5 saves the rolling buffer, which is off: Ctrl+F5 turns it on");
+                app::Notify(app::NoticeKind::Failed, "F5: the rolling buffer is off (Ctrl+F5 turns it on)");
             }
             return;
         }
         if (save) {
             TraceMark(trace::kMarkUser, 0, now);
             if (save_at_ == Clock::time_point{}) save_at_ = now + std::chrono::seconds(2);
-            LOGR("trace: F7, the rolling buffer is saved in 2 s");
-            app::Notify(app::NoticeKind::Info, "F7: saving the rolling buffer in 2 s...");
+            LOGR("trace: F5, the rolling buffer is saved in 2 s");
+            app::Notify(app::NoticeKind::Info, "F5: saving the rolling buffer in 2 s...");
         }
         trace::Mark(-1);
+        if (now - kept_t_[1] >= std::chrono::seconds(kTraceSeconds)) KeptTurn(now);
         if (save_at_ != Clock::time_point{} && now >= save_at_) {
             trace::SaveRing(app::ExeDir() / "recordings" / TraceName("_ring"), Ns(trace_t0_));
+            KeptLog(now);
             TraceSnapshot();
             seg_t_ = now;
             save_at_ = {};
@@ -2706,41 +2692,6 @@ private:
         return name;
     }
 
-    // F5 / F6: half of what a trace's start clears each, to tell which half a fault that a recording's start clears
-    // lives in
-    void Reset(uint32_t what) {
-        const char* key = what & 1 ? "reset (F5)" : "reset (F6)";
-        StatsWaits(stats_now_, false);
-        for (const Stats* st : {&stats_last_, &stats_now_}) {
-            const uint64_t* w = st->title_wait;
-            LOGR("%s: %s the title waited for the render thread: read-back %.1f, resource %.1f, fence %.1f, flush %.1f, "
-                 "copy %.1f, next frame %.1f ms",
-                 key, st == &stats_last_ ? "2 s before," : "since,", w[0] / 1e6, w[1] / 1e6, w[2] / 1e6, w[3] / 1e6,
-                 w[4] / 1e6, w[5] / 1e6);
-            uint32_t n = std::max<uint32_t>(st->shows, 1);
-            LOGR("%s: %s in-between frames %u (%u skipped, the GPU behind), title frames %u, gap %.1f..%.1f ms, %.2f ms "
-                 "each (at most %.2f); a frame's draws %.1f, paired %.1f, blended %.1f",
-                 key, st == &stats_last_ ? "2 s before," : "since,", st->shows, st->skipped, st->frames,
-                 st->frames ? st->gap_min : 0.0, st->gap_max, st->show_ms / n, st->show_ms_max, double(st->draws) / n,
-                 double(st->paired) / n, double(st->blended) / n);
-        }
-        inner_->LogInterpStats(key);
-        if (what & 1) {
-            LOGR("reset (F5): interpolation state, %zu draws shown, %zu before, %zu targets drawn, %zu key groups",
-                 shown_.draws.size(), before_.size(), drawn_.size(), groups_.size());
-            rec_ = shown_ = held_ = Frame{};
-            leavers_.clear();
-            before_.clear();
-            older_.clear();
-            drawn_.clear();
-            groups_.clear();
-        }
-        if (what & 2) {
-            LOGR("reset (F6): the backend's targets, textures and kept frames");
-            inner_->TraceReset();
-        }
-    }
-
     // F4's recording (ring false) or the rolling buffer
     void StartTrace(bool ring) {
         if (!ring) {
@@ -2791,6 +2742,8 @@ private:
         trace_ids_.clear();
         trace_keep_.clear();
         trace_t0_ = seg_t_ = Clock::now();
+        KeptTurn(trace_t0_);
+        KeptTurn(trace_t0_);
         save_at_ = last_title_ = last_show_ = {};
         skip_streak_ = 0;
         frame_render_ns_ = 0;
@@ -2854,7 +2807,24 @@ private:
         trace::Emit(trace::kPace, &p, sizeof(p));
     }
 
+    // The in-between frames' draws that took the geometry their title frame uploaded, as the renderer counts them
+    // (LogInterpStats): the one thing about the live run a trace does not hold. Counted in two windows turned every
+    // kTraceSeconds, so the line logged when an F4 recording stops covers the recording, and the one logged when
+    // the rolling buffer is saved covers its last 30 to 60 s.
+    Clock::time_point kept_t_[2] = {};  // when the window before this one began, and this one
+    void KeptTurn(Clock::time_point now) {
+        inner_->LogInterpStats(nullptr);
+        kept_t_[0] = kept_t_[1];
+        kept_t_[1] = now;
+    }
+    void KeptLog(Clock::time_point now) {
+        char why[48];
+        snprintf(why, sizeof(why), "trace, the last %.0f s", std::chrono::duration<double>(now - kept_t_[0]).count());
+        inner_->LogInterpStats(why);
+    }
+
     void StopTrace(const char* why) {
+        if (!trace_ring_) KeptLog(Clock::now());
         inner_->SetFrameSink(nullptr);
         inner_->SetGpuTiming(false);
         if (why) LOGR("trace: %s at %s", trace_ring_ ? "rolling buffer let go" : "stopped", why);
@@ -3121,7 +3091,7 @@ private:
     std::vector<uint32_t> trace_vs_, trace_ps_;
     HashSink hashes_;
     bool trace_ring_ = false;     // the recording running is the rolling buffer
-    bool ring_want_ = false;      // the rolling buffer should run (trace_ring, XBE_TRACE_RING, Ctrl+F7)
+    bool ring_want_ = false;      // the rolling buffer should run (trace_ring, XBE_TRACE_RING, Ctrl+F5)
     bool ring_hash_ = false;      // XBE_TRACE_RING_HASH=1: the rolling buffer hashes shown frames too
     bool ring_autosave_ = false;  // XBE_TRACE_RING_AUTOSAVE=1
     uint64_t trace_shown0_ = 0;   // FramesShown as the recording started
@@ -3224,32 +3194,6 @@ private:
     trace::Pace pace_;  // the last recorded
     // unlimited in-between frames: how soon a show the GPU is behind for is tried again
     static constexpr std::chrono::microseconds kBehindRetry{500};
-    // diagnosis (F5, F6): the in-between frames and the title frames they come between, in windows of 2 s
-    struct Stats {
-        uint32_t shows = 0, frames = 0, skipped = 0;
-        double gap_min = 1e9, gap_max = 0, show_ms = 0, show_ms_max = 0;
-        uint64_t draws = 0, paired = 0, blended = 0;
-        uint64_t title_wait[size_t(WaitFor::Count)] = {};  // the title thread waiting for the render thread, ns
-    };
-    uint64_t stats_wait_base_[size_t(WaitFor::Count)] = {};
-    void StatsWaits(Stats& st, bool rebase) {
-        for (size_t k = 0; k < size_t(WaitFor::Count); k++) {
-            uint64_t v = g_perf_wait_kind_ns[k].load();
-            st.title_wait[k] = v >= stats_wait_base_[k] ? v - stats_wait_base_[k] : 0;
-            if (rebase) stats_wait_base_[k] = v;
-        }
-    }
-    Stats stats_now_, stats_last_;
-    Clock::time_point stats_window_{};
-    Stats& StatsNow(Clock::time_point now) {
-        if (now - stats_window_ > std::chrono::seconds(2)) {
-            StatsWaits(stats_now_, true);
-            stats_last_ = stats_now_;
-            stats_now_ = {};
-            stats_window_ = now;
-        }
-        return stats_now_;
-    }
     std::unordered_map<uint64_t, std::pair<std::vector<int32_t>, std::vector<int32_t>>> groups_;  // Round's
     std::vector<size_t> rows_;  // Pair's
     std::vector<uint8_t> row_lanes_;
@@ -3430,7 +3374,7 @@ std::string PaceText(const trace::Pace& p) {
 
 const char* MarkName(uint8_t why) {
     switch (why) {
-        case trace::kMarkUser: return "F7";
+        case trace::kMarkUser: return "F5";
         case trace::kMarkTitleGap: return "title frame late";
         case trace::kMarkShowGap: return "in-between frame late";
         case trace::kMarkSkip: return "refresh skipped";

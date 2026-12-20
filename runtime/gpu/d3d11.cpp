@@ -2176,7 +2176,7 @@ void D3D11Backend::SetReplay(bool on) {
 // the replayed frame between the title's
 void D3D11Backend::ShowReplay(const Surface& front) {
     PerfScope perf_present{g_perf.present};
-    replay_.shows++;
+    replay_.count.shows++;
     ResizeSwap();
     // the replay's front buffer when it drew the whole frame, else the title's frame as it ended
     Target* t = FindTarget(front, false);

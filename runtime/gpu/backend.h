@@ -71,8 +71,9 @@ public:
     // GPU traces (gpu/trace.h): a recording starts from nothing kept, targets, textures and the frames kept for
     // replays, so its playback starts the same; counters[2] are the present and frame counts, read or set
     virtual void TraceReset() {}
-    // diagnosis (F5, F6): what the in-between frames drew with over the last seconds, logged
-    virtual void LogInterpStats(const char*) {}
+    // the in-between frames counted in two windows: their number, their draws, and the draws that took the geometry
+    // their title frame uploaded. why: what the logged line begins with; null turns the windows and logs nothing
+    virtual void LogInterpStats(const char* /*why*/) {}
     virtual void TraceCounters(uint64_t* /*counters*/, bool /*set*/) {}
     // the render thread's interpolation switch, which the title's frames keep their reads and geometry by
     virtual void SetInterpolation(bool) {}
@@ -131,8 +132,5 @@ inline std::atomic<uint64_t> g_perf_sync_late{0}, g_perf_sync_block{0};  // read
 
 // F3: save the next frame, every draw and target, under diag::CaptureDir
 inline std::atomic<bool> g_capture{false};
-// F5 and F6 (diagnosis): what a GPU trace's start clears, one half each, at the next present. 1 the render thread's
-// interpolation state, 2 the backend's targets, textures and kept frames.
-inline std::atomic<uint32_t> g_reset{0};
 
 }  // namespace gpu

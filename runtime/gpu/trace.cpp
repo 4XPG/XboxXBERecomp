@@ -347,9 +347,9 @@ bool StartRing(const Header& h, uint32_t seconds, uint64_t bytes) {
     g_w->base.phys.assign(mem::kPhysicalSize, 0);
     Writer::Publish({});
     Begin();
-    LOGR("trace: rolling buffer on, the last %u s (at most %.0f MB); F7 saves it, Ctrl+F7 turns it off", seconds,
+    LOGR("trace: rolling buffer on, the last %u s (at most %.0f MB); F5 saves it, Ctrl+F5 turns it off", seconds,
          double(bytes) / 1048576.0);
-    app::Notify(app::NoticeKind::Info, "Rolling buffer on: F7 saves the last %u s", seconds);
+    app::Notify(app::NoticeKind::Info, "Rolling buffer on: F5 saves the last %u s", seconds);
     return true;
 }
 

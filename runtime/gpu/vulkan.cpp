@@ -3490,7 +3490,7 @@ void VulkanBackend::SetReplay(bool on) {
 // the replayed frame between the title's: shown, then recording goes on in the same frame slot
 void VulkanBackend::ShowReplay(const Surface& front) {
     PerfScope perf_present{g_perf.present};
-    replay_.shows++;
+    replay_.count.shows++;
     DetectHdr();
     ResizeSwap();
     // the replay's front buffer when it drew the whole frame, else the title's frame as it ended

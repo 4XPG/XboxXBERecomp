@@ -7,9 +7,9 @@
 // look at memory or lock epochs no read covers (MemSig, Changed, DirtyEpoch) are recorded as their results and
 // returned in playback.
 //
-// The rolling buffer (trace_ring in the settings file, XBE_TRACE_RING=1, or Ctrl+F7) records the same stream without
+// The rolling buffer (trace_ring in the settings file, XBE_TRACE_RING=1, or Ctrl+F5) records the same stream without
 // clearing anything, into memory, in segments of a second that each start with the render state. Segments older than
-// 30 s are folded into a base image of guest memory; F7 writes the base image and the segments as a trace.
+// 30 s are folded into a base image of guest memory; F5 writes the base image and the segments as a trace.
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -22,7 +22,7 @@ namespace gpu::trace {
 
 // F4: start or stop a recording at the next present
 inline std::atomic<bool> g_toggle{false};
-// Ctrl+F7: the rolling buffer on or off; F7: the rolling buffer saved
+// Ctrl+F5: the rolling buffer on or off; F5: the rolling buffer saved
 inline std::atomic<bool> g_ring_toggle{false}, g_ring_save{false};
 // this thread's backend reads are recorded: the render thread, while a trace is written
 inline thread_local bool t_record = false;

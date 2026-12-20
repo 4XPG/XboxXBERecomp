@@ -38,7 +38,11 @@ struct Replay {
     Target held;
     uint32_t live_draws = 0, replay_draws = 0, draw_at = 0;
     CaptureLog cap;  // the title frame's capture, set aside: a replay is not part of it
-    uint64_t shows = 0, draws = 0, reused = 0;  // since Reset: replays shown, their draws, those with kept geometry
+    // replays shown, their draws, and the draws that took kept geometry: this window and the one before it. The
+    // owner turns the windows (Log with no reason), so a logged line covers a span it knows
+    struct Counts {
+        uint64_t shows = 0, draws = 0, reused = 0;
+    } count, count_before;
 
     // SizedTargetKey's bit
     uint64_t Key() const { return on ? kReplayKey : 0; }
@@ -101,8 +105,8 @@ struct Replay {
     // a replay's draw: reused says its geometry was the kept one
     void Count(bool kept_geometry) {
         if (!on) return;
-        draws++;
-        reused += kept_geometry;
+        count.draws++;
+        count.reused += kept_geometry;
     }
 
     // a copy from pixels the CPU made: the title's frame did it in memory, once; a replay leaves it out
@@ -132,12 +136,19 @@ struct Replay {
         kept.clear();
         kept_next.clear();
         held = Target{};
-        shows = draws = reused = 0;
+        count = count_before = {};
     }
 
-    void Log(const char* who, const char* why) const {
-        LOGR("%s: %s in-between frames %llu, draws %llu: kept geometry %llu", why, who, (unsigned long long)shows,
-             (unsigned long long)draws, (unsigned long long)reused);
+    // a backend's LogInterpStats. why: what the line begins with; null turns the windows and logs nothing
+    void Log(const char* who, const char* why) {
+        if (!why) {
+            count_before = count;
+            count = {};
+            return;
+        }
+        LOGR("%s: %s in-between frames %llu, draws %llu: kept geometry %llu", why, who,
+             (unsigned long long)(count_before.shows + count.shows), (unsigned long long)(count_before.draws + count.draws),
+             (unsigned long long)(count_before.reused + count.reused));
     }
 };
 
