@@ -463,6 +463,14 @@ void Graphics(Settings& s) {
             Save();
         }
     }
+    if (!s.frame_interpolation || s.renderer != Renderer::D3D12) {
+        RowFixed("Steady interpolation", s.steady_interpolation ? "On" : "Off",
+                 "Applies only with frame interpolation on, on Direct3D 12.");
+    } else if (RowCheck("Steady interpolation", &s.steady_interpolation,
+                        "Times the frames drawn between on a steady clock rather than each game frame's arrival, so "
+                        "motion steps evenly; applies at once.")) {
+        Save();
+    }
     if (RowCheck("Vertical sync", &s.vsync)) Save();
     // fps_cap paces the title itself, and only without interpolation: a title that counts time in frames runs
     // faster at anything but the console's rate
