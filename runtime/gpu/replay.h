@@ -47,18 +47,35 @@ struct Replay {
     // SizedTargetKey's bit
     uint64_t Key() const { return on ? kReplayKey : 0; }
 
-    void Begin(CaptureLog& capture) {
+    // A replay runs between the title's batches, so it can begin while a title frame is part drawn. What that frame
+    // has counted toward its HUD boundary, where SMAA and TAA resolve the scene before the HUD is drawn (scene: it
+    // drew 3D geometry, done: resolved already, bb: back buffer draws since the scene), is set aside here for the
+    // replay, which finds a boundary of its own, and put back after. Left shared, the replay took the title
+    // frame's count as its own, and the title frame found the replay's on its return.
+    struct Boundary {
+        bool scene = false, done = false;
+        uint32_t bb = 0;
+    } live;
+
+    // SetReplay's. capture: the renderer's capture set; scene, done, bb: its HUD boundary counts
+    void Begin(CaptureLog& capture, bool& scene, bool& done, uint32_t& bb) {
         on = true;
         pass++;
         replay_draws = 0;
         partial = false;
         cap = capture;
         capture = CaptureLog{};
+        live = {scene, done, bb};
+        scene = done = false;
+        bb = 0;
     }
-    void End(CaptureLog& capture) {
+    void End(CaptureLog& capture, bool& scene, bool& done, uint32_t& bb) {
         on = false;
         capture = cap;
         cap = CaptureLog{};
+        scene = live.scene;
+        done = live.done;
+        bb = live.bb;
     }
 
     // a target bound or made

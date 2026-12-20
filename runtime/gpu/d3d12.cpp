@@ -542,6 +542,7 @@ private:
     // aa_done_: this frame is already resolved (the final blit then leaves it alone)
     bool aa_scene_ = false, aa_done_ = false;
     uint32_t aa_bb_ = 0;  // back buffer draws since the scene: 1 the composite, then the HUD
+    // a replay has a boundary of its own: the title frame's is set aside for it (SetReplay, Replay::live)
     bool AaResolve(Target& t);
     bool EnsureTaa(uint32_t w, uint32_t h);
     ID3D12Resource* TaaResolve(ID3D12Resource* src, DXGI_FORMAT fmt, D3D12_RESOURCE_STATES& src_state, uint32_t w, uint32_t h);
@@ -3181,8 +3182,8 @@ void D3D12Backend::CountFps() {
 
 void D3D12Backend::SetReplay(bool on) {
     if (on == replay_.on) return;
-    if (on) replay_.Begin(cap_);
-    else replay_.End(cap_);
+    if (on) replay_.Begin(cap_, aa_scene_, aa_done_, aa_bb_);
+    else replay_.End(cap_, aa_scene_, aa_done_, aa_bb_);
     bound_rt_ = bound_ds_ = nullptr;
     bound_ms_ = false;
 }

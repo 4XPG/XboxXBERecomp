@@ -2168,8 +2168,8 @@ void D3D11Backend::CopyShown() {
 
 void D3D11Backend::SetReplay(bool on) {
     if (on == replay_.on) return;
-    if (on) replay_.Begin(cap_);
-    else replay_.End(cap_);
+    if (on) replay_.Begin(cap_, aa_scene_, aa_done_, aa_bb_);
+    else replay_.End(cap_, aa_scene_, aa_done_, aa_bb_);
     bound_rt_ = bound_ds_ = nullptr;
 }
 
