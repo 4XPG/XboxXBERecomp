@@ -496,6 +496,7 @@ void Graphics(Settings& s) {
     }
     const int anisos[] = {0, 2, 4, 8, 16};
     const char* aniso_names[] = {"As the game asks", "2x", "4x", "8x", "16x"};
+    const char* upscaling[] = {"None", "SMAA", "FSR"};  // the Upscaling row's choices, in order
     int a = 0;
     for (int i = 0; i < 5; i++)
         if (int(s.aniso) == anisos[i]) a = i;
@@ -509,10 +510,14 @@ void Graphics(Settings& s) {
         s.msaa = uint32_t(ms);
         Save();
     }
-    if (RowCheck("SMAA", &s.smaa, "Smooths the finished frame, HUD included; applies at once.")) Save();
-    if (RowCheck("FSR upscaling", &s.fsr,
-                 "AMD FSR 1 edge-adaptive upscaling of the rendered frame to the display; applies at once. "
-                 "Replaces SMAA while on.")) Save();
+    int up = s.fsr ? 2 : (s.smaa ? 1 : 0);  // 0 none, 1 SMAA, 2 FSR (upscaling[]); FSR wins if a settings file sets both, as the backends treat it
+    if (RowChoice("Upscaling", &up, upscaling, 3,
+                  "SMAA smooths the finished frame, HUD included. AMD FSR 1 edge-adaptively upscales the "
+                  "rendered frame to the display. Applies at once.")) {
+        s.smaa = up == 1;
+        s.fsr = up == 2;
+        Save();
+    }
     if (RowCheck("TAA", &s.taa,
                  "Temporal anti-aliasing: draws jitter by a subpixel and the frame resolves against the last one; "
                  "applies at once.")) Save();
