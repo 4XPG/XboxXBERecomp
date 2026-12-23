@@ -247,6 +247,7 @@ public:
     void Present(const Surface& front) override;
     void EndFrame(const Surface& front) override;
     void SetReplay(bool on) override;
+    void CutFrame() override;
     void SetReplayExtra(bool on) override { replay_.extra = on; }
     bool Interpolates() const override { return true; }
     void SetInterpolation(bool on) override { replay_.interp = on; }
@@ -390,6 +391,7 @@ private:
     int taa_read_ = 0;
     bool taa_was_ = false;
     bool taa_fresh_ = true;
+    bool hold_ = false;  // CutFrame: hold the last presented image instead of this frame
     // TAA stops at the HUD: resolved once, at the first 2D sprite over the back buffer after the 3D scene, so
     // text and gauges never enter its history. aa_scene_: the frame drew 3D geometry; aa_done_: resolved already
     bool aa_scene_ = false, aa_done_ = false;
@@ -2173,6 +2175,8 @@ void D3D11Backend::SetReplay(bool on) {
     bound_rt_ = bound_ds_ = nullptr;
 }
 
+void D3D11Backend::CutFrame() { taa_fresh_ = true; hold_ = true; }
+
 // the replayed frame between the title's
 void D3D11Backend::ShowReplay(const Surface& front) {
     PerfScope perf_present{g_perf.present};
@@ -2270,12 +2274,14 @@ void D3D11Backend::PresentFrame(const Surface& front, bool show) {
         DrawFrame(t);
         bool vsync = app::Get().vsync;
         auto perf_swap = PerfClock::now();
-        swap_->Present(vsync ? 1 : 0, !vsync && tearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
+        if (!hold_) swap_->Present(vsync ? 1 : 0, !vsync && tearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
+        hold_ = false;
         last_swap_ms_ = float(PerfMs(perf_swap));
         g_perf.swap += last_swap_ms_;
         // a flip model present unbinds the back buffer
         bound_rt_ = bound_ds_ = nullptr;
     } else {
+        hold_ = false;
         // its replays show it: the frame as it ended is held for the ones that cannot, and the GPU starts on it now
         if (t) Snapshot(replay_.held, *t);
         ctx_->Flush();

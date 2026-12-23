@@ -577,6 +577,38 @@ private:
         if (trace::Recording()) trace::Emit(trace::kInterp, &v, 1);
     }
 
+    // Pixel constant c0's alpha, tracked per draw across frames. On a camera switch the title
+    // drives it to 1 for the water accumulation quad and the final pass (their shaders subtract
+    // it), which blacks the water layer for that one frame: the one-frame dark flash on flat sea
+    // maps, in the title's own stream, so it happens with interpolation and enhancements off too.
+    // A draw whose c0.a jumps to ~1 from a lower value last frame is drawn with last frame's
+    // value instead (recorded in its DrawRec, so replays draw it clamped too).
+    struct Pc0a {
+        uint64_t key = 0, vs = 0;
+        float a = 0;
+    };
+    std::vector<Pc0a> pc0a_cur_, pc0a_prev_;
+    int pc0a_clamps_ = 0;  // draws clamped this frame (a switch frame: its present is held)
+    static uint64_t Pc0aKey(const State& s, const Cmd& c) {
+        uint64_t h = s.vs_handle;
+        auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+        mix(c.a); mix(c.b); mix(c.c); mix(c.e); mix(s.base_vertex);
+        mix(s.streams[0].vb); mix(s.index_buffer);
+        return h;
+    }
+    // last frame's c0.a for this draw: same key and occurrence, else its program's first
+    float Pc0aPrev(uint64_t key, uint64_t vs, size_t occ) const {
+        size_t seen = 0;
+        for (const Pc0a& p : pc0a_prev_) {
+            if (p.key != key) continue;
+            if (seen == occ) return p.a;
+            seen++;
+        }
+        for (const Pc0a& p : pc0a_prev_)
+            if (p.vs == vs) return p.a;
+        return -1.0f;
+    }
+
     void Execute(const Batch& b, const Cmd& c) {
         const uint8_t* data = b.bytes.data() + c.data;
         switch (c.op) {
@@ -586,19 +618,48 @@ private:
                 if (c.ps >= 0) state_.ps = b.ps[size_t(c.ps)];
                 break;
             }
-            case Op::Draw:
+            case Op::Draw: {
                 if (interpolate_) RecordDraw(c);
+                const uint64_t pkey = Pc0aKey(state_, c);
+                const float pa = state_.psc[0][3];
+                float saved = pa;
+                bool clamped = false;
+                if (pa >= 0.999f) {
+                    size_t occ = 0;
+                    for (const Pc0a& p : pc0a_cur_) occ += p.key == pkey;
+                    const float prev = Pc0aPrev(pkey, state_.vs_handle, occ);
+                    if (prev >= 0.0f && prev < 0.999f) {
+                        state_.psc[0][3] = prev;
+                        clamped = true;
+                        pc0a_clamps_++;
+                        if (interpolate_ && !rec_.draws.empty()) rec_.draws.back().pc0a = prev;
+                    }
+                }
+                pc0a_cur_.push_back({pkey, state_.vs_handle, pa});
                 inner_->Draw(state_, c.a, c.b, c.c, c.d ? data : nullptr);
+                if (clamped) state_.psc[0][3] = saved;
                 break;
+            }
             case Op::Clear: inner_->Clear(state_, c.a, c.size ? data : nullptr, c.b, c.c, c.f, c.d); break;
             case Op::Copy: inner_->Copy(c.s1, c.s2, c.a, c.b, c.c, c.f, c.g); break;
             case Op::Present:
+                pc0a_prev_ = std::move(pc0a_cur_);
+                pc0a_cur_.clear();
+                if (pc0a_clamps_) {
+                    LOGR("interp: c0.a clamped on %d draws, frame held", pc0a_clamps_);
+                    inner_->CutFrame();
+                    rec_.switch_cut = true;  // held, not shown (Show): the echo suppression in MatchRefs latches on rapid toggling, this does not
+                    pc0a_clamps_ = 0;
+                }
                 if (interpolate_) {
                     KeepFrame(c.s1);
                 } else {
                     // switched off: what was kept is stale by the time it is switched on again
                     if (shown_.at != Clock::time_point{} || rec_.open) {
                         rec_ = shown_ = held_ = Frame{};
+                        cam_spike_ = false;
+                        pc0a_prev_.clear();
+                        pc0a_cur_.clear();
                         leavers_.clear();
                         before_.clear();
                         older_.clear();
@@ -650,6 +711,7 @@ private:
         uint16_t mrow = kNoMatrix;  // a program's position is one matrix of four whole constant rows, from this one
         bool rhw = false;           // the fixed function with positions already on screen: no transform moves it
         uint64_t vs = 0;            // the program (its hash) or the fixed function's vertex format
+        float pc0a = -1.0f;       // pixel constant c0 alpha as drawn, clamped at a switch (Execute)
         bool turned = false;        // Matrices': the program keeps its matrix turned over (Form)
         std::array<std::array<float, 4>, 192> vsc{};
         std::array<std::array<float, 16>, 3> xf{};  // view, projection, world
@@ -693,6 +755,7 @@ private:
         Clock::time_point steady{};  // the same on the steady clock: a console period after the last, eased toward at
         bool open = false;
         bool cut = false;  // the camera cut or turned too far to blend: drawn as it is until the next (Match)
+        bool switch_cut = false;  // a camera switch (the MatchRefs spike): held one frame, not shown (Show)
         std::vector<Mat4> mats;      // each draw's matrix (Matrices): a program's, the fixed function's three as one
         std::vector<char> has;       // and whether it has one
         std::vector<Plan> plans;     // camera-relative interpolation: each draw's, empty for the frame matched before it
@@ -790,6 +853,7 @@ private:
             d.rhw = !(state_.vs && !state_.vs->program.empty()) && (state_.vs_handle & 0xE) == 0x4;
         }
         d.vsc = state_.vsc;
+        d.pc0a = state_.psc[0][3];
         for (int i = 0; i < 3; i++) d.xf[i] = state_.transforms[kXf[i]];
         if (size_t r = MatrixRow(d); r != kNoRow) d.mrow = uint16_t(r);
     }
@@ -820,6 +884,7 @@ private:
         held_ = std::move(shown_);
         shown_ = std::move(rec_);
         rec_ = Frame{};
+        if (shown_.cut) inner_->CutFrame();
         if (first) next_show_ = Clock::now();
         inner_->EndFrame(front);
     }
@@ -1785,6 +1850,30 @@ private:
         }
         return false;
     }
+    // A camera switch (the title's own views: external, cockpit, HUD only) does not fly the eye to its new
+    // place: it is there in one title frame, and the frame after that it is flying on from there as usual.
+    // Blending through it by screw puts the eye halfway there for an in-between frame, where the things
+    // fixed to the eye and the aircraft (the canopy, the aircraft itself) stand at the wrong size: the
+    // one-frame zoom. The switch is told from a fast turn, which does blend, by the move before: the move
+    // into the switch differs from the move before it by the switch's offset, at the depth of those things
+    // (ten near planes out: in clip terms z/w at 0.9 * the lens's a). In Deadly Skies' trace the residual
+    // at that depth is over 0.4 of the half-width at every switch (the cockpit/HUD toggles included) and
+    // under it in all but a handful of the 1144 ordinary pairs, those handful being switches of other
+    // kinds; the pair after a switch reads the same residual backwards, handled in MatchRefs.
+    static constexpr double kSwitchAt = 0.4;
+    static double SwitchMetric(const Mat4& res, double la) {
+        const double q = 0.9 * la;
+        double worst = 0;
+        static constexpr double kAt[5][2] = {{0, 0}, {0.5, 0.5}, {-0.5, 0.5}, {0.5, -0.5}, {-0.5, -0.5}};
+        for (const auto& p : kAt) {
+            double x = p[0] * res[0] + p[1] * res[4] + q * res[8] + res[12];
+            double y = p[0] * res[1] + p[1] * res[5] + q * res[9] + res[13];
+            double w = p[0] * res[3] + p[1] * res[7] + q * res[11] + res[15];
+            if (!(w > 0)) return 1e9;
+            worst = std::max(worst, std::hypot(x / w - p[0], y / w - p[1]));
+        }
+        return worst;
+    }
     // The same for a frame of reference several draws told, at those draws: how far a draw's origin goes across the
     // picture, outright or past where the move takes the far plane behind it, whichever is less. Parallax's point is
     // a guess at where a scene's things are, and a frame of reference may be one aircraft's: one passing a replay's
@@ -1840,11 +1929,37 @@ private:
             uint32_t cx = rec_.draws[size_t(x.second)].count, cy = rec_.draws[size_t(y.second)].count;
             return cx != cy ? cx > cy : x.second < y.second;
         });
+        // every seed's switch residual (SwitchMetric), over the frame's seeds directly: the heaviest
+        // Ref need not be the scene's camera (a fixed-function HUD Ref can outweigh it, and has no lens
+        // to take the residual at), while every static seed's move carries the switch alike
+        std::vector<double> frame_spike;
+        int lens_changed = 0, lens_seen_n = 0;
         for (const auto& [a, b] : seeds_) {
             const Mat4 &ta = shown_.mats[size_t(a)], &tb = rec_.mats[size_t(b)];
             const uint32_t count = rec_.draws[size_t(b)].count;
             bool found = false;
             seed_of_[size_t(b)] = a;
+            // this seed's switch residual: its move against the move before it (held_ holds the matrices
+            // of the frame before shown_, aligned with before_'s draws, which shown_'s draws match into)
+            double spike = -1;
+            bool lens_seen = false, lens_bad = false;
+            {
+                double la = 0, lb = 0, la2 = 0, lb2 = 0;
+                bool have_lens = Lens(ta, &la, &lb);
+                if (have_lens && Lens(tb, &la2, &lb2)) {
+                    lens_seen = true;
+                    lens_bad = !SameLens(la, lb, la2, lb2);  // a lens switched, not flown: a switch too
+                }
+                const DrawRec& da = shown_.draws[size_t(a)];
+                if (!lens_bad && have_lens && da.match >= 0 && size_t(da.match) < held_.mats.size() &&
+                    size_t(da.match) < held_.has.size() && held_.has[size_t(da.match)]) {
+                    Mat4 ip, ia, iprev;
+                    if (Invert(held_.mats[size_t(da.match)], ip) && Invert(ta, ia) && Invert(Mul(ip, ta), iprev))
+                        spike = SwitchMetric(Mul(iprev, Mul(ia, tb)), la);
+                }
+            }
+            if (spike >= 0) frame_spike.push_back(spike);
+            if (lens_seen) lens_seen_n++, lens_changed += lens_bad;
             for (size_t r = 0; r < refs.size(); r++) {
                 Ref& ref = refs[r];
                 if (!Carries(ref.move, true, ta, tb)) continue;
@@ -1872,6 +1987,12 @@ private:
             if (!Lens(tb, &ref.la, &ref.lb)) ref.la = ref.lb = 0;
             refs.push_back(ref);
         }
+        cam_switch_ = false;
+        if (frame_spike.size() >= 2) {
+            std::sort(frame_spike.begin(), frame_spike.end());
+            cam_switch_ = frame_spike[frame_spike.size() / 2] > kSwitchAt;
+        }
+        if (lens_seen_n >= 2 && lens_changed * 2 > lens_seen_n) cam_switch_ = true;
         size_t kept = 0;
         for (Ref& r : refs) {
             if (r.members < 2 || !Invert(r.move, r.back)) continue;
@@ -2293,6 +2414,14 @@ private:
         bool gone = gone_cut_ && MostlyGone(taken);
         Plans(taken);
         if (gone) rec_.cut = true;
+        // a camera switch: drawn as it is, as on a cut (SwitchMetric). The pair after a switch reads
+        // the residual backwards (its move before is the switch's), so only the first of a run cuts.
+        if (cam_switch_ && !cam_spike_) {
+            rec_.cut = true;
+            rec_.switch_cut = true;
+            LOGR("interp: camera switch, frame drawn as it is (match %llu)", match_no_);
+        }
+        cam_spike_ = cam_switch_;
         if (log_match_) LogMatch(taken);
         match_no_++;
     }
@@ -2472,6 +2601,10 @@ private:
         float t = std::clamp(
             duration<float>(steady ? slot + kSteadyLead - shown_.steady : now - shown_.at).count() * float(console), 0.0f,
             1.0f);
+        if (shown_.switch_cut) {
+            LOGR("interp: switch frame held at show (match %llu)", match_no_);
+            return;  // a camera switch: hold the last shown image (the cut frame is dark by the title's own fade constant)
+        }
         ShowAt(t);
         double ms = duration<double, std::milli>(Clock::now() - now).count();
         if (trace::Recording()) {
@@ -2526,16 +2659,20 @@ private:
                 case Op::Draw: {
                     if (di == leave_at_ && !leavers_.empty() && t < 1.0f && !shown_.cut) ShowLeavers(s, t);
                     const DrawRec& d = shown_.draws[di++];
+                    const float saved_pa = s.psc[0][3];
+                    if (d.pc0a >= 0.0f) s.psc[0][3] = d.pc0a;
                     s.simple[kMCountEnable >> 2] = 0;
                     const uint8_t* indices = c.d ? data : nullptr;
                     if (planned) {
                         const Plan& p = shown_.plans[di - 1];
                         if (p.kind == Plan::kMatrix && t < 1.0f && !shown_.cut) {
                             DrawPlanned(s, c, indices, p, di - 1, t);
+                            s.psc[0][3] = saved_pa;
                             break;
                         }
                         if (p.kind != Plan::kRows) {
                             inner_->Draw(s, c.a, c.b, c.c, indices);
+                            s.psc[0][3] = saved_pa;
                             break;
                         }
                     }
@@ -2553,6 +2690,7 @@ private:
                     } else {
                         inner_->Draw(s, c.a, c.b, c.c, indices);
                     }
+                    s.psc[0][3] = saved_pa;
                     break;
                 }
                 case Op::Clear: inner_->Clear(s, c.a, c.size ? data : nullptr, c.b, c.c, c.f, c.d); break;
@@ -2560,6 +2698,7 @@ private:
                 default: break;
             }
         }
+        if (shown_.cut) inner_->CutFrame();
         inner_->ShowReplay(shown_.front);
         inner_->SetReplay(false);
     }
@@ -2725,6 +2864,9 @@ private:
             // nothing kept from before: playback starts from the same nothing
             inner_->TraceReset();
             rec_ = shown_ = held_ = Frame{};
+            cam_spike_ = false;
+            pc0a_prev_.clear();
+            pc0a_cur_.clear();
             leavers_.clear();
             before_.clear();
             older_.clear();
@@ -3195,6 +3337,8 @@ private:
     uint64_t match_no_ = 0;
     std::unordered_map<uint64_t, int8_t> forms_;  // Matrices': which way round each program keeps its matrix
     std::unordered_map<uint64_t, std::array<int32_t, 2>> uniq_;  // FindRefs': a key's one draw in each frame
+    bool cam_switch_ = false;  // FindRefs: the seeds' moves jumped against the ones before (a camera switch)
+    bool cam_spike_ = false;   // the last match jumped: its echo in this match is not a second switch
     std::vector<std::pair<int32_t, int32_t>> seeds_;
     std::vector<char> seeded_a_, seeded_b_, cut_to_;  // cut_to_: the new frame's draws a cut Ref carries
     std::vector<int32_t> seed_of_;  // the new frame's draws that are one of a kind in both frames: the old frame's

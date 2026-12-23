@@ -36,6 +36,12 @@ public:
     // replay's own, count no pixels and leave guest memory alone; ShowReplay shows the replay's front buffer.
     virtual void EndFrame(const Surface& front) { Present(front); }
     virtual void SetReplay(bool) {}
+    // a frame the interpolation cuts (a camera switch, MatchRefs): no history-based resolve (TAA) may
+    // carry the view before it into this frame, and its present is held (the previous image stays up
+    // one frame): the title drives its water layer to black on the switch frame itself (a fade
+    // constant it sets for that frame), so showing it flashes the whole screen dark
+    virtual void CutFrame() {}
+
     // draws of the frame before drawn into a replay (the render thread's Leavers): not the replayed frame's own, they
     // take their geometry from guest memory and leave the replay's count of its draws alone
     virtual void SetReplayExtra(bool) {}

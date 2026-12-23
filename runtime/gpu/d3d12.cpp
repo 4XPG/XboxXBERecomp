@@ -221,6 +221,7 @@ public:
     void Present(const Surface& front) override;
     void EndFrame(const Surface& front) override;
     void SetReplay(bool on) override;
+    void CutFrame() override;
     void SetReplayExtra(bool on) override { replay_.extra = on; }
     void ShowReplay(const Surface& front) override;
     bool ShowBehind() override { return fence_->GetCompletedValue() < show_fence_[shows_ % 2]; }
@@ -537,6 +538,7 @@ private:
     int taa_read_ = 0;
     bool taa_was_ = false;  // last frame's TAA setting, for the reset when it is switched on
     bool taa_fresh_ = true;  // the history targets hold nothing of the last frame yet
+    bool hold_ = false;      // CutFrame: hold the last presented image instead of this frame
     // SMAA/TAA stop at the HUD: resolved once, at the first 2D sprite drawn over the back buffer after the 3D
     // scene, so text and gauges never enter the history or the edge pass. aa_scene_: the frame drew 3D geometry;
     // aa_done_: this frame is already resolved (the final blit then leaves it alone)
@@ -3188,6 +3190,8 @@ void D3D12Backend::SetReplay(bool on) {
     bound_ms_ = false;
 }
 
+void D3D12Backend::CutFrame() { taa_fresh_ = true; hold_ = true; }
+
 // the replayed frame between the title's: shown, then recording goes on in the same frame's allocator
 void D3D12Backend::ShowReplay(const Surface& front) {
     PerfScope perf_present{g_perf.present};
@@ -3252,6 +3256,7 @@ void D3D12Backend::EndFrame(const Surface& front) { PresentFrame(front, false); 
 
 void D3D12Backend::PresentFrame(const Surface& front, bool show) {
     PerfScope perf_present{g_perf.present};
+    if (!show) hold_ = false;  // unshown: the hold lapses (the render thread holds its shows itself)
     if (cap_.file) {
         FinishCapture(front);
     } else if (g_capture.exchange(false) && CaptureOn()) {
@@ -3276,7 +3281,8 @@ void D3D12Backend::PresentFrame(const Surface& front, bool show) {
     if (show) {
         bool vsync = app::Get().vsync;
         auto perf_swap = PerfClock::now();
-        swap_->Present(vsync ? 1 : 0, !vsync && tearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
+        if (!hold_) swap_->Present(vsync ? 1 : 0, !vsync && tearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
+        hold_ = false;
         last_swap_ms_ = float(PerfMs(perf_swap));
         g_perf.swap += last_swap_ms_;
     }

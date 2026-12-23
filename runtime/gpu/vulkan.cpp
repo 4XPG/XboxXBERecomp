@@ -547,6 +547,7 @@ public:
     bool Lost() override { return lost_; }
     void EndFrame(const Surface& front) override;
     void SetReplay(bool on) override;
+    void CutFrame() override;
     void SetReplayExtra(bool on) override { replay_.extra = on; }
     bool Interpolates() const override { return true; }
     void SetInterpolation(bool on) override { replay_.interp = on; }
@@ -720,6 +721,8 @@ private:
     int taa_read_ = 0;
     bool taa_was_ = false;
     bool taa_fresh_ = true;
+    bool hold_ = false;       // CutFrame: hold the last presented image instead of this frame
+    int32_t prev_index_ = -1;  // the last presented swap chain image
     // TAA stops at the HUD: resolved once, at the first 2D sprite over the back buffer after the 3D scene, so
     // text and gauges never enter its history. aa_scene_: the frame drew 3D geometry; aa_done_: resolved already
     bool aa_scene_ = false, aa_done_ = false;
@@ -3487,6 +3490,8 @@ void VulkanBackend::SetReplay(bool on) {
     bound_rt_ = bound_ds_ = nullptr;
 }
 
+void VulkanBackend::CutFrame() { taa_fresh_ = true; hold_ = true; }
+
 // the replayed frame between the title's: shown, then recording goes on in the same frame slot
 void VulkanBackend::ShowReplay(const Surface& front) {
     PerfScope perf_present{g_perf.present};
@@ -3579,15 +3584,26 @@ void VulkanBackend::PresentFrame(const Surface& front, bool to_window) {
     auto perf_swap = PerfClock::now();
     bool show = to_window && !minimized_ && swapchain_ && Acquire(f.acquired, index);
     last_swap_ms_ = float(PerfMs(perf_swap));
-    if (show) DrawFrame(t, index);
+    if (show && hold_ && prev_index_ >= 0 && prev_index_ != int32_t(index)) {
+        // hold the previous image instead of this cut frame: copy it over this back buffer
+        Transition(swap_images_[prev_index_], kCopySource);
+        Transition(swap_images_[index], kCopyDest);
+        EndRendering();
+        VkImageSubresourceLayers layer{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        VkImageCopy copy{layer, {0, 0, 0}, layer, {0, 0, 0}, {bb_w_, bb_h_, 1}};
+        vkCmdCopyImage(Cmd(), swap_images_[prev_index_].image, kCopySource, swap_images_[index].image, kCopyDest, 1, &copy);
+        Transition(swap_images_[index], VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    } else if (show) DrawFrame(t, index);
     // its replays show it: the frame as it ended is held for the ones that cannot
     else if (!to_window && t) Snapshot(replay_.held, *t);
+    hold_ = false;
     Presenting p{f.acquired, show ? rendered_[index] : VK_NULL_HANDLE};
     Submit(false, show ? &p : nullptr);
     present_value_[presents_ % (kFrames + 1)].store(value_);
     if (show) {
         perf_swap = PerfClock::now();
         PresentImage(index);
+        prev_index_ = int32_t(index);
         last_swap_ms_ += float(PerfMs(perf_swap));
     }
     g_perf.swap += last_swap_ms_;
