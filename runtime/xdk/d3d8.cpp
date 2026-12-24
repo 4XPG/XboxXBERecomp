@@ -234,26 +234,16 @@ uint32_t GuestDeferred(uint32_t rs) {
     }
 }
 
-uint32_t CanonicalDeferred(uint32_t guest) {
-    if (!LegacyDeferred()) {
-        uint32_t i = guest - kGuestDeferredFirst;
-        return i < kDeferredCount ? gpu::kRsDeferredFirst + i : kNoState;
-    }
-    for (uint32_t rs = gpu::kRsDeferredFirst; rs < gpu::kRsComplexFirst; rs++)
-        if (GuestDeferred(rs) == guest) return rs;
-    return kNoState;
-}
-
 // the guest table index of a renderer state, kNoState when this XDK is older than the state
 uint32_t GuestState(uint32_t rs) {
     if (rs >= gpu::kRsComplexFirst) {
         if (kGuestComplexGap && rs == kGuestComplexGap) return kNoState;
         uint32_t guest = kGuestComplexFirst + (rs - gpu::kRsComplexFirst);
         if (kGuestComplexGap && rs > kGuestComplexGap) guest--;  // the states from the gap up sit one lower
-        return guest;
+        return guest < kRenderStateCount ? guest : kNoState;
     }
     if (rs >= gpu::kRsDeferredFirst) return GuestDeferred(rs);
-    return rs;
+    return rs < kGuestDeferredFirst ? rs : kNoState;
 }
 
 // CDevice fields mirrored so the recompiled getters and resource code see what the XDK would
@@ -473,7 +463,8 @@ uint32_t GuestRs(uint32_t rs) {
 
 // the 5849 number of a D3D_RenderState index, kRsMax where it maps to none
 uint32_t HostRs(uint32_t guest) {
-    if (XDK_RenderState_Deferred == xdk::kUnknown) return guest;
+    // 4242 supplies the older D3DRS layout even when the newer RenderState keys are absent.
+    if (!LegacyDeferred() && XDK_RenderState_Deferred == xdk::kUnknown) return guest;
     for (uint32_t rs = 0; rs < gpu::kRsMax; rs++) {
         if (GuestRs(rs) == guest) return rs;
     }
@@ -1597,6 +1588,7 @@ HLE_FASTCALL(D3DDevice_SetVertexShaderConstant4, 0) {
     uint32_t reg = a[0], src = a[1];
     for (uint32_t i = 0; i < 4 && reg + i < 192; i++) std::memcpy(g_state.vsc[reg + i].data(), HostPtr(src + i * 16), 16);
     NoteLightBank(reg, 4);
+    return 0;
 }
 
 HLE_FASTCALL(D3DDevice_SetVertexShaderConstantNotInlineFast, 1) {
