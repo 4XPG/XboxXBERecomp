@@ -2961,7 +2961,7 @@ SamplerDesc StageSampler(const State& s, int i, const DrawTextures& stages, bool
     sd.max_lod = mip ? VK_LOD_CLAMP_NONE : sd.min_lod;
     bool border = sd.u == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || sd.v == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
                   sd.w == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
-    if (border) Color(t[kTssBorderColor], sd.border);
+    if (border) SamplerBorder(t[kTssBorderColor], stages.info[i].shadow != 0, sd.border);
     if (stages.info[i].shadow) {
         // the console tests texel OP r, Vulkan tests r OP texel; both reversed (g_reversed_depth) keep the OP
         bool filtered = (lin(min) || lin(mag)) && depth_linear;

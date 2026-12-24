@@ -260,6 +260,7 @@ void LogPerf();    // once a second with diag::Perf
 // guest values
 float Bits(uint32_t v);
 void Color(uint32_t argb, float* o);
+void SamplerBorder(uint32_t argb, bool shadow, float* rgba);
 // D3DCMP_NEVER 0x200 to D3DCMP_ALWAYS 0x207 as Direct3D 11 and 12 number them, from 1
 uint32_t CmpFunc(uint32_t v);
 DXGI_FORMAT HostFormat(Host h);

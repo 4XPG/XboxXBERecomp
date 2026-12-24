@@ -1819,7 +1819,7 @@ D3D11_SAMPLER_DESC StageSampler(const State& s, int i, const DrawTextures& stage
     sd.MipLODBias = std::clamp(Bits(t[kTssMipLodBias]), kLodBiasMin, kLodBiasMax);
     sd.MinLOD = float(t[kTssMaxMipLevel]);
     sd.MaxLOD = mip ? D3D11_FLOAT32_MAX : sd.MinLOD;
-    Color(t[kTssBorderColor], sd.BorderColor);
+    SamplerBorder(t[kTssBorderColor], stages.info[i].shadow != 0, sd.BorderColor);
     if (stages.info[i].shadow) {
         // the console tests texel OP r, Direct3D tests r OP texel; both reversed (g_reversed_depth) keep the OP
         sd.Filter = lin(min) || lin(mag) ? D3D11_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT

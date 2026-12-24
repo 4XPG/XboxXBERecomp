@@ -304,6 +304,13 @@ void Color(uint32_t argb, float* o) {
     o[3] = (argb >> 24) / 255.0f;
 }
 
+void SamplerBorder(uint32_t argb, bool shadow, float* rgba) {
+    Color(argb, rgba);
+    // Out-of-map taps compare against the border as depth. Reverse it with the texels
+    // so a white (far) border stays unshadowed, including the filtered edge taps.
+    if (shadow && g_reversed_depth) rgba[0] = rgba[1] = rgba[2] = 1.0f - rgba[0];
+}
+
 DXGI_FORMAT HostFormat(Host h) {
     switch (h) {
         case Host::BC1: return DXGI_FORMAT_BC1_UNORM;
