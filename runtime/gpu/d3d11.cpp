@@ -944,6 +944,7 @@ void D3D11Backend::UploadTarget(Target& t, const Surface& s) {
         pitch = t.gw * 4;
         px = LatchCpuChanges(t);
     } else {
+        trace::Read(d.data, TotalSize(d));
         DecodeLevel(d, 0, 0, static_cast<const uint8_t*>(kernel::HostPtr(d.data)), nullptr, px, pitch);
     }
     ComPtr<ID3D11ShaderResourceView> tex = CreatePixelTexture(px, pitch, d.width, d.height);
@@ -1135,6 +1136,7 @@ ID3D11ShaderResourceView* D3D11Backend::BindGuestTexture(const State& s, int sta
             g_perf.texups++;
             g_perf.texup_bytes += total;
             tx.sig = sig;
+            trace::Read(d.data, total);
             UploadTexture(tx, d, p, colours);
             tx.pack_gen = 0;
         }
@@ -2410,6 +2412,7 @@ void D3D11Backend::Sync(uint32_t data, uint32_t) {
     uint32_t pitch = GuestPitch(t.gw);
     uint8_t* guest = static_cast<uint8_t*>(kernel::HostPtr(data));
     for (uint32_t y = 0; y < t.gh; y++) std::memcpy(guest + size_t(y) * pitch, &px[size_t(y) * t.gw * 4], t.gw * 4);
+    trace::Wrote(data, pitch * t.gh);
     t.read = std::move(px);
     t.drawn = false;
     t.sig = MemSig(t.data, t.bytes);

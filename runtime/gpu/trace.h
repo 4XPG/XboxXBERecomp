@@ -135,9 +135,17 @@ struct Bookmark {
 };
 static_assert(sizeof(Bookmark) == 16);
 
+// Fixed-width fields on disk. Renderer follows app::Renderer, msaa is the settings index.
+struct Graphics {
+    uint32_t renderer = 0, msaa = 0;
+    uint8_t smaa = 0, fsr = 0, taa = 0, wide = 0;
+    bool operator==(const Graphics&) const = default;
+};
+static_assert(sizeof(Graphics) == 12);
+
 struct Header {
     char magic[4] = {'X', 'T', 'R', 'C'};
-    uint32_t version = 2;
+    uint32_t version = 3;
     uint32_t state_size = 0, cmd_size = 0;
     uint32_t guest_w = 0, guest_h = 0;
     uint32_t window_w = 0, window_h = 0;  // the swap chain's
@@ -150,9 +158,12 @@ struct Header {
     // version 2: a saved rolling buffer, which starts with the live run's targets and interpolation history as they
     // were, where playback starts from nothing: its first frames can differ
     uint32_t warm = 0, reserved = 0;
+    Graphics graphics;
+    uint32_t reserved3 = 0;
 };
 constexpr size_t kHeaderV1 = 88;  // sizeof(Header) before warm
 static_assert(offsetof(Header, warm) == kHeaderV1);
+static_assert(offsetof(Header, graphics) == 96 && sizeof(Header) == 112);
 
 // recording, render thread
 bool Start(const std::filesystem::path& path, const Header& h);

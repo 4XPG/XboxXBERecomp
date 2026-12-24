@@ -402,12 +402,14 @@ void ReadStagePalette(const State& s, int stage, const TextureDesc& d, StagePale
     constexpr uint32_t kPaletteSizeShift = 30;
     if (d.format != kFmtP8 || !s.palettes[size_t(stage)]) return;
     uint32_t header = s.palettes[size_t(stage)];
+    trace::Read(header, kPaletteData + sizeof(uint32_t));
     palette.va = mem::VirtualFromPhysical(kernel::R32(header + kPaletteData));
     uint32_t size_code = kernel::R32(header + kPaletteCommon) >> kPaletteSizeShift;
     // compared every draw, hashed only when the colours changed
     static std::unordered_map<uint32_t, PaletteCopy> copies;
     PaletteCopy& copy = copies[palette.va];
     size_t bytes = (std::size(copy.colours) >> size_code) * sizeof(uint32_t);
+    trace::Read(palette.va, uint32_t(bytes));
     const void* now = kernel::HostPtr(palette.va);
     if (copy.bytes != bytes || std::memcmp(copy.colours, now, bytes)) {
         std::memset(copy.colours, 0, sizeof(copy.colours));

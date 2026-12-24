@@ -2704,6 +2704,11 @@ private:
     }
 
     // GPU traces (gpu/trace.h), the render thread's: recorded from a present on
+    trace::Graphics TraceGraphics() const {
+        const auto& s = app::Get();
+        return {uint32_t(renderer_), s.msaa, s.smaa, s.fsr, s.taa, app::Widescreen()};
+    }
+
     void AtPresent() {
         bool toggle = trace::g_toggle.exchange(false);
         bool ring_toggle = trace::g_ring_toggle.exchange(false), save = trace::g_ring_save.exchange(false);
@@ -2717,6 +2722,10 @@ private:
             TracePace(false);
             TraceCost(now);
         }
+        // One header per file. Keep the last frame under its original settings.
+        const bool changed = trace::Recording() &&
+            (app::Get().render_percent != trace_percent_ || app::Get().aniso != trace_aniso_ ||
+             TraceGraphics() != trace_graphics_);
         // F4's recording
         if (trace::Recording() && !trace_ring_) {
             if (save) {
@@ -2726,16 +2735,16 @@ private:
             const char* why = toggle ? nullptr
                               : now - trace_t0_ > std::chrono::seconds(kTraceSeconds) ? "30 s"
                               : trace::Written() > kTraceBytes                        ? "the size cap"
-                              : app::Get().render_percent != trace_percent_          ? "a render scale change"
+                              : changed                                               ? "a graphics settings change"
                                                                                        : "";
             if (!why || *why) StopTrace(why);
             return;
         }
-        // the rolling buffer: let go for F4, when turned off, or when the render scale changes (playback can't follow)
+        // The ring starts fresh when the picture settings change.
         if (trace_ring_) {
             const char* why = toggle                                           ? "F4"
                               : !ring_want_                                    ? ""
-                              : app::Get().render_percent != trace_percent_ ? "a render scale change"
+                              : changed                                        ? "a graphics settings change"
                                                                                : nullptr;
             if (why) StopTrace(*why ? why : nullptr);
         }
@@ -2890,7 +2899,8 @@ private:
         h.output_w = out.width;
         h.output_h = out.height;
         h.render_percent = trace_percent_ = app::Get().render_percent;
-        h.aniso = app::Get().aniso;
+        h.aniso = trace_aniso_ = app::Get().aniso;
+        h.graphics = trace_graphics_ = TraceGraphics();
         h.console_hz = app::ConsoleRefresh();
         h.monitor_hz = app::MonitorRefresh();
         h.interp = interpolate_;
@@ -3254,7 +3264,8 @@ private:
     uint8_t gamma_[768] = {};
     bool have_gamma_ = false;
     Clock::time_point trace_t0_{};
-    uint32_t trace_percent_ = 0;
+    uint32_t trace_percent_ = 0, trace_aniso_ = 0;
+    trace::Graphics trace_graphics_;
     std::unordered_map<const void*, uint32_t> trace_ids_;
     std::vector<std::shared_ptr<void>> trace_keep_;
     std::vector<uint32_t> trace_vs_, trace_ps_;
@@ -3818,7 +3829,7 @@ int PlayTrace(std::unique_ptr<Backend> inner, const wchar_t* path) {
     bool stop = false;
     Threaded::PlayInfo info;
     {
-        Threaded player(std::move(inner), false, app::Renderer::D3D12, true);
+        Threaded player(std::move(inner), false, app::Get().renderer, true);
         player.Play(rd, sink, interp, ts, env(L"XBE_TRACE_FAST") != L"1", env(L"XBE_TRACE_REALTIME") == L"1", stop,
                     info);
     }

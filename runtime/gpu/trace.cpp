@@ -532,7 +532,10 @@ bool Reader::Open(const std::filesystem::path& path) {
     std::vector<uint8_t> body;
     if (!Next(t, body) || t != kHeader || body.size() < kHeaderV1) return false;
     std::memcpy(&h_, body.data(), std::min(body.size(), sizeof(Header)));
-    return std::memcmp(h_.magic, "XTRC", 4) == 0;
+    if (std::memcmp(h_.magic, "XTRC", 4) != 0) return false;
+    if (h_.version == 1) return true;
+    if (h_.version == 2) return body.size() >= offsetof(Header, graphics);
+    return h_.version == 3 && body.size() >= sizeof(Header) && h_.graphics.renderer <= 2 && h_.graphics.msaa <= 3;
 }
 
 bool Reader::Next(Rec& type, std::vector<uint8_t>& body) {

@@ -364,6 +364,30 @@ int PlayTrace(HINSTANCE inst, const wchar_t* path) {
     s.height = h.output_h;
     s.render_percent = h.render_percent;
     s.aniso = h.aniso;
+    if (h.version >= 3) {
+        const auto& g = h.graphics;
+        s.renderer = Renderer(g.renderer);
+        s.msaa = g.msaa;
+        s.smaa = g.smaa != 0;
+        s.fsr = g.fsr != 0;
+        s.taa = g.taa != 0;
+        s.aspect = g.wide ? 2 : 1;
+    } else {
+        s.renderer = Renderer::D3D12;
+        LOGR("trace: v%u has no renderer settings, using Direct3D 12 and local AA, upscaling and aspect defaults", h.version);
+    }
+    // Explicit backend comparisons take precedence over the recording.
+    char name[16] = {};
+    DWORD n = GetEnvironmentVariableA("XBE_TRACE_RENDERER", name, sizeof(name));
+    if (n && n < sizeof(name)) {
+        if (!strcmp(name, "d3d11")) s.renderer = Renderer::D3D11;
+        else if (!strcmp(name, "d3d12")) s.renderer = Renderer::D3D12;
+        else if (!strcmp(name, "vulkan")) s.renderer = Renderer::Vulkan;
+        else LOGE("trace: ignoring unknown XBE_TRACE_RENDERER=%s", name);
+    }
+    s.renderer = gpu::Renderer(s.renderer);
+    LOGR("trace: playing on %s, MSAA %ux, SMAA %d, FSR %d, TAA %d, aspect %s", RendererName(s.renderer),
+         1u << s.msaa, s.smaa, s.fsr, s.taa, s.aspect == 0 ? "auto" : s.aspect == 1 ? "4:3" : "16:9");
     s.vsync = false;
     s.custom_textures = false;
     s.dump_textures = false;
@@ -383,13 +407,7 @@ int PlayTrace(HINSTANCE inst, const wchar_t* path) {
     ImGui::CreateContext();
     ImGui::GetIO().IniFilename = nullptr;
     ImGui_ImplWin32_Init(g_hwnd);
-    // XBE_TRACE_RENDERER=d3d11|vulkan: played through that renderer; Direct3D 12 otherwise, as traces are recorded
-    std::unique_ptr<gpu::Backend> backend;
-    char name[16] = {};
-    GetEnvironmentVariableA("XBE_TRACE_RENDERER", name, sizeof(name));
-    if (!strcmp(name, "d3d11")) backend = gpu::CreateD3D11Backend();
-    else if (!strcmp(name, "vulkan")) backend = gpu::CreateVulkanBackend();
-    else backend = gpu::CreateBackend();
+    auto backend = gpu::CreateRenderer(s.renderer);
     if (!backend->Init(h.guest_w, h.guest_h)) return 1;
     int code = gpu::PlayTrace(std::move(backend), path);
     logx::Flush();
