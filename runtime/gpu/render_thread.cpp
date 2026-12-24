@@ -1940,14 +1940,16 @@ private:
     // fixed to the eye and the aircraft (the canopy, the aircraft itself) stand at the wrong size: the
     // one-frame zoom. The switch is told from a fast turn, which does blend, by the move before: the move
     // into the switch differs from the move before it by the switch's offset, at the depth of those things
-    // (ten near planes out: in clip terms z/w at 0.9 * the lens's a). In Deadly Skies' trace the residual
-    // at that depth is over 0.4 of the half-width at every switch (the cockpit/HUD toggles included) and
-    // under it in all but a handful of the 1144 ordinary pairs, those handful being switches of other
-    // kinds; the pair after a switch reads the same residual backwards, handled in MatchRefs.
+    // (ten near planes out: in clip terms z/w at 0.9 * the lens's a). The pair after a switch reads the
+    // same residual backwards, handled in MatchRefs.
     static constexpr double kSwitchAt = 0.4;
     static double SwitchMetric(const Mat4& res, double la) {
         const double q = 0.9 * la;
-        double worst = 0;
+        // On a pullback perspective divides the displacement by the increased depth. Also measure
+        // the change in scale at a sample corner (radius sqrt(0.5)) using the old depth. Use the centre
+        // for this axial component so a turn that sends one corner away still blends normally.
+        const double depth = q * res[11] + res[15];
+        double worst = std::max(0.0, depth - 1.0) * std::sqrt(0.5);
         static constexpr double kAt[5][2] = {{0, 0}, {0.5, 0.5}, {-0.5, 0.5}, {0.5, -0.5}, {-0.5, -0.5}};
         for (const auto& p : kAt) {
             double x = p[0] * res[0] + p[1] * res[4] + q * res[8] + res[12];
@@ -2417,6 +2419,7 @@ private:
                 rf.row = uint16_t(row);
                 std::memcpy(rf.v, v, 16);
             };
+            if (d.prog && d.vs != a.vs) continue;  // only the matrix carries across programs
             if (d.prog) {
                 // the other constants: those the position reads move with it, the rest unless they jump (a row
                 // that moves on as it did the frame before does not)
@@ -2480,6 +2483,49 @@ private:
         rec_.cut = false;
     }
 
+    // A distant aircraft changes programs, then changes to a simpler model. Both changes break
+    // all three keys. Treating the parts as leavers draws a second aircraft for one title frame.
+    void PairReplacements(std::vector<char>& taken) {
+        std::vector<size_t> from, to;
+        for (size_t i = 0; i < taken.size(); i++)
+            if (!taken[i] && shown_.draws[i].prog && shown_.has[i]) from.push_back(i);
+        if (from.size() < 2) return;
+        for (size_t j = 0; j < rec_.draws.size(); j++)
+            if (rec_.draws[j].match < 0 && rec_.draws[j].prog && rec_.has[j] && !cut_to_[j]) to.push_back(j);
+        if (to.size() == from.size()) {
+            // The entire remaining sequence must agree in order, part sizes and position layout.
+            for (size_t k = 0; k < to.size(); k++) {
+                const DrawRec &a = shown_.draws[from[k]], &b = rec_.draws[to[k]];
+                if (a.vs == b.vs || a.count != b.count || a.mrow != b.mrow) return;
+            }
+        } else if (to.size() == 1) {
+            // The simplified mesh continues the body transform shared by several old parts.
+            // Only retire the group if it is compact (all origins within 5% of the body's depth).
+            const DrawRec &a = shown_.draws[from.front()], &b = rec_.draws[to.front()];
+            if (a.vs != b.vs || a.loose == b.loose) return;
+            const Mat4& body = shown_.mats[from.front()];
+            if (!(body[15] > 0)) return;
+            bool jump;
+            if (Residual(body, rec_.mats[to.front()], &jump) > 0.01 || jump) return;
+            size_t same = 0;
+            for (size_t i : from) {
+                const Mat4& part = shown_.mats[i];
+                if (shown_.draws[i].mrow != a.mrow) return;
+                for (size_t r : {12u, 13u, 15u})
+                    if (std::abs(part[r] - body[r]) > 0.05 * body[15]) return;
+                same += Near(body, part);
+            }
+            if (same < 2) return;
+        } else return;
+        for (size_t k = 0; k < to.size(); k++)
+            if (!ContinuesRefs(int32_t(from[k]), int32_t(to[k]))) return;
+        for (size_t k = 0; k < to.size(); k++) {
+            rec_.draws[to[k]].match = int32_t(from[k]);
+            taken[from[k]] = 1;
+        }
+        for (size_t k = to.size(); k < from.size(); k++) replaced_[from[k]] = 1;
+    }
+
     void MatchRefs() {
         if (log_match_ && !match_no_) {
             char v[64];
@@ -2495,6 +2541,7 @@ private:
         RoundRefs(&DrawRec::ident, taken);
         RoundRefs(&DrawRec::key, taken);
         RoundRefs(&DrawRec::loose, taken);
+        PairReplacements(taken);
         bool gone = gone_cut_ && MostlyGone(taken);
         Plans(taken);
         if (gone) rec_.cut = true;
