@@ -705,7 +705,9 @@ private:
                 const float pa = state_.psc[0][3];
                 float saved = pa;
                 bool clamped = false;
-                if (pa >= 0.999f) {
+                // Only a bound pixel shader uses these constants. Fixed-function draws inherit
+                // stale alpha from earlier passes, which can falsely hold every frame of a cutscene.
+                if (state_.ps && pa >= 0.999f) {
                     size_t occ = 0;
                     for (const Pc0a& p : pc0a_cur_) occ += p.key == pkey;
                     const float prev = Pc0aPrev(pkey, state_.vs_handle, occ);
@@ -716,7 +718,7 @@ private:
                         if (interpolate_ && !rec_.draws.empty()) rec_.draws.back().pc0a = prev;
                     }
                 }
-                pc0a_cur_.push_back({pkey, state_.vs_handle, pa});
+                if (state_.ps) pc0a_cur_.push_back({pkey, state_.vs_handle, pa});
                 inner_->Draw(state_, c.a, c.b, c.c, c.d ? data : nullptr);
                 if (clamped) state_.psc[0][3] = saved;
                 break;
