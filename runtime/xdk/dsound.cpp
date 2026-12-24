@@ -2883,8 +2883,11 @@ BUFFER(SetPlayRegion, 3) {
 }
 BUFFER(SetLoopRegion, 3) {
     if (!Fits(a[1], a[2], v.play_len)) return kInvalidCall;
-    bool whole = !a[2] && XDK_MixBins_Mask;  // 3911 forgets the start then
-    v.loop_start = whole ? 0 : std::min(a[1], v.play_len);
+    // 3911 ignores the start for zero length. Also use the whole region for a
+    // missing loop point (Deadly Skies passes -1 sample as 0xFFFFFFFE bytes).
+    // Clamping it to the end would stop the voice on its first wrap.
+    bool whole = !a[2] && (XDK_MixBins_Mask || a[1] > v.play_len);
+    v.loop_start = whole ? 0 : a[1];
     v.loop_len = a[2] ? a[2] : v.play_len - v.loop_start;
     return 0;
 }
