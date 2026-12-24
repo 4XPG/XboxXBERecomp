@@ -93,6 +93,15 @@ constexpr bool AllKnown(const LayoutKey (&keys)[N]) {
 #ifndef XDK_CDevice_Palettes
 #define XDK_CDevice_Palettes 0xFFFFFFFFu
 #endif
+#ifndef XDK_CDevice_ReportPages
+#define XDK_CDevice_ReportPages 0xFFFFFFFFu
+#endif
+#ifndef XDK_CDevice_OverlaySurface
+#define XDK_CDevice_OverlaySurface 0xFFFFFFFFu
+#endif
+#ifndef XDK_CDevice_OverlayFlip
+#define XDK_CDevice_OverlayFlip 0xFFFFFFFFu
+#endif
 #ifndef XDK_CDevice_RenderTarget
 #define XDK_CDevice_RenderTarget 0xFFFFFFFFu
 #endif
@@ -122,6 +131,9 @@ constexpr bool AllKnown(const LayoutKey (&keys)[N]) {
 #endif
 #ifndef XDK_CDevice_VertexShader
 #define XDK_CDevice_VertexShader 0xFFFFFFFFu
+#endif
+#ifndef XDK_CDevice_VertexShaderHandle
+#define XDK_CDevice_VertexShaderHandle 0xFFFFFFFFu
 #endif
 #ifndef XDK_CDevice_BackBufferScale
 #define XDK_CDevice_BackBufferScale 0xFFFFFFFFu
@@ -200,4 +212,47 @@ constexpr bool AllKnown(const LayoutKey (&keys)[N]) {
 #endif
 #ifndef XDK_XPP_Previous
 #define XDK_XPP_Previous 0xFFFFFFFFu
+#endif
+// render state numbers older libraries give D3D_RenderState, where they are not 5849's
+#ifndef XDK_RenderState_Deferred
+#define XDK_RenderState_Deferred 0xFFFFFFFFu
+#endif
+#ifndef XDK_RenderState_DeferredCount
+#define XDK_RenderState_DeferredCount 0xFFFFFFFFu
+#endif
+#ifndef XDK_RenderState_Complex
+#define XDK_RenderState_Complex 0xFFFFFFFFu
+#endif
+#ifndef XDK_RenderState_ComplexAbsent
+#define XDK_RenderState_ComplexAbsent 0u
+#endif
+// D3DTSS_ADDRESSU's number where the sampler states come after the combiner ones (XDK 3911: 10)
+#ifndef XDK_TextureState_Sampler
+#define XDK_TextureState_Sampler 0u
+#endif
+// 1 where DirectSound takes mix bins as a mask (XDK 3911), not a DSMIXBINS list
+#ifndef XDK_MixBins_Mask
+#define XDK_MixBins_Mask 0u
+#endif
+// 1 where a plain sound takes one of the chip's 3D voices when the others are gone, and Play holds no sound for
+// SynchPlayback (up to XDK 4134)
+#ifndef XDK_Voices_Shared
+#define XDK_Voices_Shared 0u
+#endif
+// 1 where the listener's right hand turns with the commit alone, so a sound's own 3D setting still takes the last one
+// while an orientation waits (up to XDK 5028)
+#ifndef XDK_Listener_SideLate
+#define XDK_Listener_SideLate 0u
+#endif
+// what a 3D sound's front gives the centre bin when that is its fifth. 0: nothing, the centre plays it at its distance
+// (up to XDK 4531). 1: a share, and a centre listed later is silent until the next 3D setting (4627). 2: the reverb
+// send takes the direct filter then too (up to 5028). 3: a centre listed later plays at once. 4: the front gives its
+// share away without a centre as well (5344)
+#ifndef XDK_Centre_Share
+#define XDK_Centre_Share 3u
+#endif
+// 1 where DirectSound works out only what has changed (from XDK 5344 on): its own I3DL2 listener goes out with the
+// title's first listener call, and a stopped sound knows nothing of a listener that moved
+#ifndef XDK_Listener_Unsent
+#define XDK_Listener_Unsent 0u
 #endif

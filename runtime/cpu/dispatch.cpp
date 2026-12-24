@@ -8,7 +8,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -269,16 +268,21 @@ uint32_t CallGuest(X86Context& ctx, uint32_t fn, const uint32_t* args, size_t co
 }  // namespace kernel
 
 namespace kernel {
-// return addresses found on the guest stack, the cheapest way to place a guest event
+std::vector<StackEntry> GuestStack(const X86Context& ctx, int words) {
+    std::vector<StackEntry> out;
+    for (int i = 0; i < words; i++) {
+        uint32_t offset = uint32_t(i) * 4;
+        if (!mem::IsCommitted(ctx.esp + offset)) break;
+        uint32_t v = R32(ctx.esp + offset);
+        if (dispatch::InCode(v)) out.push_back({offset, v});
+    }
+    return out;
+}
+
 void LogGuestStack(X86Context& ctx, int words) {
     LOGE("  eax %08X ecx %08X edx %08X ebx %08X esp %08X ebp %08X esi %08X edi %08X", ctx.eax, ctx.ecx, ctx.edx, ctx.ebx,
          ctx.esp, ctx.ebp, ctx.esi, ctx.edi);
-    for (int i = 0; i < words; i++) {
-        uint32_t a = ctx.esp + uint32_t(i) * 4;
-        if (!mem::IsCommitted(a)) break;
-        uint32_t v = R32(a);
-        if (dispatch::InCode(v)) LOGE("  [esp+%03X] %08X", i * 4, v);
-    }
+    for (const StackEntry& e : GuestStack(ctx, words)) LOGE("  [esp+%03X] %08X", e.offset, e.returns_to);
 }
 }  // namespace kernel
 
@@ -310,12 +314,21 @@ void x86_priv(X86Context& ctx, uint32_t va, const char* what) {
     (void)ctx;
 }
 
+// debug titles print through OutputDebugString; the other services (prompt, symbol loads) have no debugger to answer
+void x86_debug_service(X86Context& ctx) {
+    constexpr uint32_t kPrint = 1;
+    if (ctx.eax == kPrint) {
+        std::string text = kernel::ReadAnsiString(ctx.ecx);
+        while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
+        LOGR("debug print: %s", text.c_str());
+    }
+    ctx.eax = 0;
+}
+
 // the guest measured time against a 733.33 MHz time stamp counter
 uint64_t x86_rdtsc() {
-    using namespace std::chrono;
-    static const auto start = steady_clock::now();
-    auto ns = duration_cast<nanoseconds>(steady_clock::now() - start).count();
-    uint64_t sec = uint64_t(ns) / 1000000000ull, rem = uint64_t(ns) % 1000000000ull;
+    uint64_t ns = uint64_t(kernel::GuestNs());
+    uint64_t sec = ns / 1000000000ull, rem = ns % 1000000000ull;
     return sec * 733333333ull + rem * 733333333ull / 1000000000ull;
 }
 

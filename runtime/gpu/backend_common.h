@@ -10,6 +10,7 @@
 #include <windows.h>
 #include <d3dcommon.h>
 #include <dxgi1_6.h>
+#include <wrl/client.h>
 
 #include <chrono>
 #include <cstdint>
@@ -122,8 +123,9 @@ struct PsoKey {
     int32_t zbias;
     float zslope;
     uint32_t rtfmt;
-    uint32_t sprite;  // DrawShaders::sprite
-    uint32_t samples = 1;  // MSAA samples of the bound targets (1 for a non-MSAA draw; only the D3D12 backend draws MSAA)
+    uint32_t sprite;   // DrawShaders::sprite
+    uint32_t samples;  // of the bound targets
+    uint32_t unclipped;  // no clipping at the near and far planes, set by RenderHooks::Pipeline
 };
 
 // Blit's settings past the source and its rectangle
@@ -134,7 +136,7 @@ struct BlitOptions {
     float mul = 1;            // colour scale
     DXGI_FORMAT rtv = kBgra;  // the target's format
     bool over = false;        // premultiplied over the target, which keeps its alpha
-    uint32_t samples = 1;     // MSAA samples of the destination (a twin): the pipeline matches it
+    const float* colour = nullptr;  // FrameColour's rows, then through BlitColourHlsl
 };
 
 // the last targets EnsureTarget and FindTarget marked used, so target_used_ is written once a frame each
@@ -156,12 +158,11 @@ struct DrawShaders {
     bool fixed_transform = false;  // fixed function on untransformed vertices: the shader reads matrices and lights
     bool sprite = false;           // a program's points drawn as point sprites (SpriteHlsl)
     FixedKey fk;
+    uint32_t variant = 0;  // ShaderHooks::VertexVariant
     uint64_t vkey = 0;
     uint64_t vh = 0;
     uint64_t pkey = 0;
     uint64_t ph = 0;
-    ID3DBlob* vs_code = nullptr;
-    ID3DBlob* ps_code = nullptr;
 };
 
 // the render target's console size in pixels, or the depth buffer's without one
@@ -175,7 +176,8 @@ struct StageInfo {
     TexInfo info[4];
     bool rt[4] = {};            // stage samples a render target
     float k[4] = {1, 1, 1, 1};  // Extension::Sample's k
-    float wide[4] = {};         // host texels per console texel of a target read into a smaller one, 0 otherwise
+    float wide[4] = {};         // kTexWide: host texels per console texel of the target, 0 otherwise
+    float wide_box[4] = {};     // kTexWide: console texels across the box each tap averages
 };
 
 // a smaller depth surface's console size, above the address bits
@@ -201,6 +203,7 @@ constexpr uint32_t kTaddressWrap = 1;
 constexpr uint32_t kTaddressClamp = 3;
 
 constexpr uint32_t kQuadVertices = 6;  // a quad drawn as two triangles
+constexpr uint32_t kQuadCorners = 4;
 
 constexpr uint64_t kPixelKeySalt = 0x9E3779B97F4A7C15ull;
 
@@ -279,22 +282,33 @@ RECT ViewportScissorRect(const State& s, uint32_t gw, float w, float h);
 
 // shaders and pipeline keys
 DrawShaders ClassifyShaders(const State& s, const Assembled& a, uint32_t count);
+bool QuadsOneByOne(const State& s, uint32_t prim, uint32_t count);
 void EnsureProgramHash(const State& s);
 uint64_t VertexKey(const State& s, const Assembled& a, const DrawShaders& sh);
 std::string VertexHlsl(const State& s, const Assembled& a, const DrawShaders& sh);
 std::string SpriteHlsl();
 void KeyBlend(const State& s, PsoKey& k);
+// an unblended draw with no pixel shader or depth test
+bool PlainCopy(const State& s);
+// after a draw that writes depth: which path laid it, for the EQUAL passes over it
+void LatchDepthPath(TargetBase& ds, bool program, const Assembled& a);
 void KeyDepthStencil(const State& s, const Assembled& a, const TargetBase* ds, PsoKey& k);
 void KeyRasterizer(const State& s, const Assembled& a, PsoKey& k);
+// a draw's key for drawing it again into a target of format fmt alone, untested and unblended
+PsoKey RedrawKey(PsoKey k, DXGI_FORMAT fmt);
 bool UnitTexcoords(const Assembled& a);
 // HUD upscale: the pixel shader pull keys of a draw, and the CPU half-texel inset of a single-stage
 // pretransformed sprite's UVs (true when it moved any; then the pull of stage 0 is off)
 void SpriteUvKey(const State& s, const StageInfo& stages, Assembled& a, PixelKey& pk);
 bool PullSpriteUvs(const State& s, Assembled& a, const StageInfo& stages);
+void FillQuadConstants(const Assembled& a, DrawConstants& c);
 bool AnyStageWraps(const State& s);
 D3D_PRIMITIVE_TOPOLOGY PrimitiveTopology(const Assembled& a);
 bool SpriteOnStage3(const State& s, uint32_t prim);
 State SpriteStageZero(const State& s);
+
+// console texels across the box each tap on target t averages in a pass into rt, 0 for a plain tap
+float TapBox(const State& s, int stage, const TargetBase& t, const TargetBase& rt, uint32_t guest_w);
 
 // draw constants
 void FillSurfaceConstants(const State& s, GuestExtent size, DrawConstants& c);
@@ -303,6 +317,8 @@ void FillCombinerConstants(const State& s, DrawConstants& c);
 void FillDepthConstants(const State& s, const DrawShaders& sh, const PsoKey& k, DrawConstants& c);
 // target_scale: host pixels per console pixel of the bound target
 float RenderTargetShift(const State& s, const DrawShaders& sh, float target_scale);
+// host pixels a draw into the target moves right and down
+float PixelOffset(const TargetBase& target, uint32_t guest_w, uint32_t guest_h);
 // rt_shift: RenderTargetShift, for the stages that read a target
 void FillTextureConstants(const State& s, const StageInfo& stages, float rt_shift, DrawConstants& c);
 void FillTransformConstants(const State& s, GuestExtent size, DrawConstants& c);
@@ -314,6 +330,12 @@ GuestPoint ReadGuestPoint(uint32_t points, uint32_t i);
 DrawnRect ReadDrawnRect(uint32_t src_rects, uint32_t dst_points, uint32_t i);
 UINT ScaleUnsigned(int32_t v, float sc);
 
+// a captured draw: its line in frame.txt and its occlusion query
+struct CountedLine {
+    uint32_t line;
+    uint32_t query;
+};
+
 // one F3 frame capture: every draw in a text file, each target as the frame leaves it, the textures it read
 struct CaptureLog {
     FILE* file = nullptr;
@@ -321,7 +343,9 @@ struct CaptureLog {
     uint32_t i = 0;   // the next line's number
     uint32_t rt = 0;  // surface data of the target the frame is drawing to
     std::unordered_set<uint32_t> seen;     // textures saved
+    std::unordered_set<uint32_t> levels;   // textures whose lower levels were saved
     std::unordered_set<uint64_t> shaders;  // shaders written
+    std::vector<CountedLine> counted;
 };
 // a draw as its capture line has it: ds the depth surface bound, 0 without
 struct DrawCall {
@@ -340,5 +364,25 @@ void WriteBmp(const CaptureLog& cap, const char* name, const std::vector<uint8_t
 // the output showing monitor mon, false when no adapter has it; Windows' SDR brightness there in nits
 bool FindOutput(IDXGIFactory4* factory, HMONITOR mon, DXGI_OUTPUT_DESC1& desc);
 float SdrWhiteNits(HMONITOR mon);
+
+// HDR10 output: a display with Windows HDR on, its peak and SDR white in nits
+struct HdrDisplay {
+    bool on = false;
+    float peak = 1000;
+    float paper = kDefaultPaperNits;
+};
+// the window's display, looked up again when the window moves to another or Windows switches HDR; render thread
+class HdrWatch {
+public:
+    const HdrDisplay& Update();
+
+private:
+    Microsoft::WRL::ComPtr<IDXGIFactory4> factory_;  // one made before Windows HDR was switched no longer tells
+    HMONITOR mon_ = nullptr;
+    HdrDisplay display_;
+};
+bool HdrOn();  // any thread: what the last look up found
+// GameInfo::frame_colour or the colour blind setting as three float4 rows, w 1; false leaves rows as they were
+bool FrameColour(float rows[12]);
 
 }  // namespace gpu

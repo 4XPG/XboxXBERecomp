@@ -331,7 +331,7 @@ void Note(const char* text) {
 // the monitor's modes, widest first, each size once
 std::vector<Mode> Modes() {
     std::vector<Mode> modes;
-    HMONITOR mon = static_cast<HMONITOR>(Monitor());
+    HMONITOR mon = static_cast<HMONITOR>(FindMonitor(Get().monitor));
     MONITORINFOEXW mi{};
     mi.cbSize = sizeof(mi);
     if (!GetMonitorInfoW(mon, &mi)) return modes;
@@ -351,17 +351,17 @@ std::vector<Mode> Modes() {
 
 void Display(Settings& s) {
     bool changed = false;
-    static std::vector<std::string> monitors = Monitors();
+    auto monitors = Monitors();
     if (monitors.size() > 1) {
-        std::string current = s.monitor && s.monitor <= monitors.size() ? monitors[s.monitor - 1] : "Primary display";
+        std::string current = s.monitor.empty() ? "Primary display" : s.monitor;
         if (RowListBegin("Monitor", current.c_str())) {
-            if (ListItem("Primary display", s.monitor == 0)) {
-                s.monitor = 0;
+            if (ListItem("Primary display", s.monitor.empty())) {
+                s.monitor.clear();
                 changed = true;
             }
             for (uint32_t i = 0; i < monitors.size(); i++)
-                if (ListItem(monitors[i].c_str(), s.monitor == i + 1)) {
-                    s.monitor = i + 1;
+                if (ListItem(monitors[i].device.c_str(), s.monitor == monitors[i].device)) {
+                    s.monitor = monitors[i].device;
                     changed = true;
                 }
             ImGui::EndPopup();
@@ -373,7 +373,7 @@ void Display(Settings& s) {
         s.display_mode = DisplayMode(mode);
         changed = true;
     }
-    static uint32_t list_monitor = ~0u;
+    static std::string list_monitor = "unset";
     static std::vector<Mode> list;
     if (list_monitor != s.monitor) list = Modes(), list_monitor = s.monitor;
     // a window may be any size: common 16:10 and 16:9 ones that fit the monitor join its own modes (a 16:10 window on a

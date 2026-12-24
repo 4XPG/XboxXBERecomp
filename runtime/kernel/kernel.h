@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -141,6 +142,8 @@ int32_t ReleaseSemaphore(Object& o, int32_t count, uint32_t& status);
 int32_t ReleaseMutant(Object& o, uint32_t& status);
 int64_t Now100ns();                           // system time, 100 ns since 1601
 int64_t ToDeadline(int64_t due_100ns);        // relative or absolute to a steady clock deadline in ns
+int64_t GuestNs();                            // steady ns since start that stop while held
+void HoldGuestTime(bool held);                // the guest's clocks stand still while held, any thread
 void QueueDpc(uint32_t dpc, uint32_t arg1, uint32_t arg2);
 struct Thread;
 // apc_routine runs on apc_thread with (apc_context, due low, due high) each time the timer fires
@@ -168,7 +171,14 @@ ThreadRef CurrentRef();
 void StartHostThread(const char* name, std::function<void(X86Context&)> fn);
 void RunDpcs(X86Context& ctx);
 void InitKernelData();
+// return addresses found in the stack's first words, the cheapest way to place a guest event
+struct StackEntry {
+    uint32_t offset;  // from esp
+    uint32_t returns_to;
+};
+std::vector<StackEntry> GuestStack(const X86Context& ctx, int words);
 void LogGuestStack(X86Context& ctx, int words);
+void WriteState(const std::filesystem::path& dir);  // F3: threads.txt, memory.txt and memory.bin
 X86Context& CurrentContext();
 ThreadRef CreateThread(uint32_t stack_size, uint32_t tls_size, uint32_t system_routine, uint32_t start_routine,
                        uint32_t start_context, bool suspended);
@@ -180,6 +190,7 @@ void SuspendPoint();           // blocks the current thread while it is suspende
 bool RunApcs(Thread& t);
 void QueueApc(Thread& t, uint32_t routine, uint32_t a1, uint32_t a2, uint32_t a3);
 std::vector<ThreadRef> Threads();
+std::vector<ObjectRef> WaitsOn(const Thread& t);  // what its kernel wait blocks on, empty while it runs
 
 // files
 void MountDefaults(const std::string& game_dir, const std::string& data_dir);
@@ -199,6 +210,15 @@ extern std::string g_launch_file;
 // The display a title keeps up through a quick reboot (D3DDevice_PersistDisplay): its front buffer goes to a file
 // beside launch.bin, and the next instance finds it as a surface at AvGetSavedDataAddress.
 void SavePersistedDisplay(uint32_t common, uint32_t format, uint32_t size, const void* pixels, uint32_t bytes);
+// the same frame at the size the host drew it, BGRA rows without padding
+struct HostPicture {
+    uint32_t w = 0;
+    uint32_t h = 0;
+    std::vector<uint8_t> px;
+};
+void SetHostDisplay(HostPicture picture);  // goes along with the next SavePersistedDisplay
+// the previous instance's picture when these guest pixels are the display it kept, else null; render thread
+const HostPicture* KeptHostDisplay(const void* pixels, uint32_t pitch, uint32_t w, uint32_t h);
 uint32_t SavedDataAddress();
 void SetSavedDataAddress(uint32_t surface);
 // one bit of note carried with the kept display to the next instance

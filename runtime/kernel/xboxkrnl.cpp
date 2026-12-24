@@ -9,6 +9,7 @@
 #include "kernel/crypto.h"
 #include "kernel/exports.h"
 #include "xbe/xbe.h"
+#include "xdk/dsound.h"
 
 namespace kernel {
 
@@ -68,11 +69,7 @@ void PutSystemTime(uint32_t va, uint64_t t) {
     W32(va + 4, uint32_t(t >> 32));
 }
 
-uint64_t InterruptTime() {
-    using namespace std::chrono;
-    static const auto start = steady_clock::now();
-    return uint64_t(duration_cast<nanoseconds>(steady_clock::now() - start).count() / 100);
-}
+uint64_t InterruptTime() { return uint64_t(GuestNs() / 100); }
 
 }  // namespace
 
@@ -105,10 +102,8 @@ void InitKernelData() {
     W32(DataAddress(157), 10000);  // 1 ms in 100 ns units
     // the start of the clock
     std::thread([] {
-        auto start = std::chrono::steady_clock::now();
         for (;;) {
-            auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
-            W32(g_tick_count_va, uint32_t(ms));
+            W32(g_tick_count_va, uint32_t(GuestNs() / 1000000));
             PutSystemTime(DataAddress(120), InterruptTime());
             PutSystemTime(DataAddress(154), uint64_t(Now100ns()));
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -237,9 +232,7 @@ KERNEL_EXPORT(228, NtSetSystemTime, 2) {
 constexpr uint64_t kPerfFrequency = 3375000;
 
 KERNEL_EXPORT(126, KeQueryPerformanceCounter, 0) {
-    using namespace std::chrono;
-    static const auto start = steady_clock::now();
-    uint64_t ns = uint64_t(duration_cast<nanoseconds>(steady_clock::now() - start).count());
+    uint64_t ns = uint64_t(GuestNs());
     uint64_t v = ns / 1000000000ull * kPerfFrequency + ns % 1000000000ull * kPerfFrequency / 1000000000ull;
     ctx.edx = uint32_t(v >> 32);
     return uint32_t(v);
@@ -1235,6 +1228,7 @@ KERNEL_EXPORT(29, ExSaveNonVolatileSetting, 4) {
 // XC_LANGUAGE: the language setting, for a title offering it; XBE_LANGUAGE (the setting's numbers) to test one
 static uint32_t Language() {
     if (const char* e = std::getenv("XBE_LANGUAGE")) return uint32_t(std::atoi(e));
+    if (app::kGame.language) return app::kGame.language();
     return app::kGame.languages.empty() ? 1 : app::Get().language;
 }
 
@@ -1249,7 +1243,7 @@ KERNEL_EXPORT(24, ExQueryNonVolatileSetting, 5) {
     switch (index) {
         case 7: v = Language(); break;             // XC_LANGUAGE
         case 8: v = VideoFlags(); break;          // XC_VIDEO_FLAGS
-        case 9: v = 0; break;                      // XC_AUDIO_FLAGS stereo
+        case 9: v = dsound::AudioFlags(); break;   // XC_AUDIO_FLAGS
         case 0x103: v = 0x00400100; break;         // XC_FACTORY_AV_REGION NTSC-M
         case 0x104: v = 1; break;                  // XC_FACTORY_GAME_REGION north america
         case 0x12: v = 1; break;                   // XC_DVD_REGION
@@ -1262,7 +1256,7 @@ KERNEL_EXPORT(24, ExQueryNonVolatileSetting, 5) {
         if (value && len >= 0x100) {
             W32(value + 0xE8, Language());            // language
             W32(value + 0xEC, VideoFlags());          // video flags
-            W32(value + 0xF0, 0);                     // audio flags, stereo
+            W32(value + 0xF0, dsound::AudioFlags());  // audio flags
             W32(value + 0x58, 0x00400100);            // factory video standard
             W32(value + 0x2C, 1);                     // factory game region
         }

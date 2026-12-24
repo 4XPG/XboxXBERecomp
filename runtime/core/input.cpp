@@ -232,6 +232,7 @@ uint32_t HeldControls() {
 void SwallowHeld() {
     for (auto& w : g_swallow) w = (1u << app::kCtrlStart) | (1u << app::kCtrlBack);
 }
+bool AnyController() { return SDL_HasGamepad(); }
 
 uint16_t HeldOnAnyController() {
     constexpr std::pair<SDL_GamepadButton, uint16_t> kFaceButtons[] = {

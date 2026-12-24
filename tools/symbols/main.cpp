@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -59,9 +60,9 @@ std::string Lower(std::string s) {
 struct Sig {
     uint32_t len = 0;
     uint64_t hash = 0;
-    std::vector<Sig> calls;  // callees, two levels deep
+    std::vector<Sig> calls;  // callees, two levels deep, three where two do not tell lookalikes apart
     bool leaf = true;        // callees not recorded
-    bool deep = false;       // lookalikes exist, always check callees' callees
+    bool deep = false;       // lookalikes exist, always check every level
     std::string sec;         // library section, candidates elsewhere are skipped
     uint32_t count = 1;
     uint32_t nth = 0;
@@ -70,6 +71,7 @@ struct Sig {
     std::vector<uint32_t> ret;  // stack bytes each ret pops
     uint8_t regs = 0;           // registers read before written, bit per kRegs
     bool shape = false;         // ret and regs are known
+    std::vector<std::string> abi;  // argument locations as in a config's [abi], empty for the usual ones
 };
 
 std::string Regs(uint8_t m) {
@@ -111,6 +113,7 @@ struct DataRef {
 constexpr uint16_t kMasked = 0x100;  // above every byte value
 constexpr size_t kMaxInsnLen = 15;   // longest x86 instruction
 constexpr uint32_t kAlign = 16;      // function alignment the linker pads to
+constexpr uint32_t kJumpLen = 5;     // one rel32 jump
 
 // XBE with a masked linear sweep of its code sections
 struct Image {
@@ -207,12 +210,13 @@ struct Image {
         if (in.raw.imm[0].is_relative && (cond || in.raw.imm[0].size == 8)) labels.insert(Target(va, in));
     }
 
-    // sweeps the named sections, then restarts decoding at call targets the sweep ran past
+    // sweeps the named sections, then restarts decoding at functions the sweep ran past
     void Sweep(const std::vector<std::string>& names) {
         for (auto& s : x.sections) {
             if (std::find(names.begin(), names.end(), s.name) == names.end()) continue;
             code.push_back(SweepSection(s));
         }
+        FollowPointers();
         FollowCalls();
         std::sort(calls.begin(), calls.end());
         calls.erase(std::unique(calls.begin(), calls.end()), calls.end());
@@ -231,14 +235,31 @@ struct Image {
         return c;
     }
 
+    // decodes from o until it falls back in step with an instruction start the sweep already has
+    void SweepFrom(Code& c, size_t o) {
+        do o += SweepInstruction(c, o);
+        while (o < c.b.size() && !c.start[o]);
+    }
+
     void FollowCalls() {
         for (uint32_t va : std::vector<uint32_t>(calls)) {
             auto c = const_cast<Code*>(CodeAt(va));
-            if (!c || c->start[va - c->va]) continue;
-            size_t o = va - c->va;
-            // stops once decoding falls back in step with an instruction start the sweep already has
-            do o += SweepInstruction(*c, o);
-            while (o < c->b.size() && !c->start[o]);
+            if (c && !c->start[va - c->va]) SweepFrom(*c, va - c->va);
+        }
+    }
+
+    // library functions behind data that only a table in their own section points at
+    void FollowPointers() {
+        constexpr uint8_t kFrame[] = {0x55, 0x8B, 0xEC};  // push ebp; mov ebp, esp
+        for (auto& c : code) {
+            if (c.name == ".text") continue;
+            for (size_t o = 0; o + 4 <= c.b.size(); o += 4) {
+                uint32_t va = 0;
+                std::memcpy(&va, c.b.data() + o, 4);
+                size_t t = va - c.va;
+                if (va < c.va || t + sizeof kFrame > c.b.size() || c.start[t]) continue;
+                if (std::equal(std::begin(kFrame), std::end(kFrame), c.b.begin() + t)) SweepFrom(c, t);
+            }
         }
     }
 
@@ -442,15 +463,22 @@ struct Image {
                in.mnemonic == ZYDIS_MNEMONIC_INT3 || in.mnemonic == ZYDIS_MNEMONIC_NOP;
     }
 
-    // deep also checks the callees' own callees
+    // a library function's .text callee is title code; a lone jump has nothing else to compare
+    bool CallsTitle(uint32_t va, uint32_t len, uint32_t callee) const {
+        auto from = CodeAt(va);
+        auto to = CodeAt(callee);
+        return len > kJumpLen && from && to && from->name != ".text" && to->name == ".text";
+    }
+
+    // deep checks every recorded level, else only the direct callees
     bool CallsMatch(uint32_t va, const Sig& s, bool deep) const {
         auto out = ExternalTargets(va, s.len);
         if (out.size() != s.calls.size()) return false;
         for (size_t i = 0; i < out.size(); i++) {
             auto& c = s.calls[i];
-            if (!c.len) continue;
+            if (!c.len || CallsTitle(va, s.len, out[i])) continue;
             if (Hash(out[i], c.len) != c.hash) return false;
-            if (deep && !c.leaf && !CallsMatch(out[i], c, false)) return false;
+            if (deep && !c.leaf && !CallsMatch(out[i], c, true)) return false;
         }
         return true;
     }
@@ -484,7 +512,7 @@ struct Image {
         }
     }
 
-    // several hits or known lookalikes: keep the hits whose callees' callees match too
+    // several hits or known lookalikes: keep the hits that match on every level
     void KeepDeepMatches(const std::vector<const Sig*>& sigs, std::vector<std::vector<uint32_t>>& r) const {
         for (size_t i = 0; i < sigs.size(); i++) {
             if (r[i].size() <= 1 && !sigs[i]->deep) continue;
@@ -531,6 +559,18 @@ struct SigFile {
     std::set<std::string> names;  // every [symbols] name, with or without a signature
 };
 
+std::vector<std::string> ReadLocations(const toml::array& a) {
+    std::vector<std::string> r;
+    for (auto& e : a) r.push_back(e.value_or(std::string()));
+    return r;
+}
+
+std::string WriteLocations(const std::vector<std::string>& v) {
+    std::string r = "[";
+    for (size_t i = 0; i < v.size(); i++) r += (i ? ", \"" : "\"") + v[i] + "\"";
+    return r + "]";
+}
+
 // callee: [len, hash] or [len, hash, [callees]]
 void ReadCalls(const toml::array& a, Sig& s) {
     for (auto& e : a) {
@@ -570,6 +610,7 @@ Sig ReadSig(const toml::table& t) {
             for (int i = 0; i < kRegCount; i++)
                 if (e.value_or(std::string()) == kRegs[i]) s.regs |= uint8_t(1 << i);
     }
+    if (auto a = t["abi"].as_array()) s.abi = ReadLocations(*a);
     return s;
 }
 
@@ -606,6 +647,7 @@ std::string WriteSig(const Sig& s) {
             if (s.regs >> i & 1) r += std::string(n++ ? ", \"" : "\"") + kRegs[i] + "\"";
         r += "]";
     }
+    if (!s.abi.empty()) r += ", abi = " + WriteLocations(s.abi);
     return r + "}";
 }
 
@@ -656,6 +698,7 @@ struct Config {
     std::map<std::string, uint32_t> data;
     std::map<std::string, uint32_t> xtlid;  // export ids of functions no signing title links
     std::map<uint32_t, std::string> functions;
+    std::map<std::string, std::vector<std::string>> abi;
 };
 
 bool LoadConfig(const fs::path& p, Config& cfg) {
@@ -675,6 +718,9 @@ bool LoadConfig(const fs::path& p, Config& cfg) {
     if (auto s = t["functions"].as_table())
         for (auto& [k, v] : *s)
             cfg.functions[uint32_t(std::stoul(std::string(k.str()), nullptr, 0))] = v.value_or(std::string());
+    if (auto s = t["abi"].as_table())
+        for (auto& [k, v] : *s)
+            if (auto a = v.as_array()) cfg.abi[std::string(k.str())] = ReadLocations(*a);
     return true;
 }
 
@@ -700,24 +746,40 @@ struct Title {
 
 constexpr int kCallDepth = 2;  // callee levels a signature records
 
-Sig SweepSig(const Image& img, const std::vector<uint32_t>& known, uint32_t va, int depth) {
+Sig SweepSig(const Image& img, const std::vector<uint32_t>& known, uint32_t va, int levels) {
     Sig s;
     auto c = img.CodeAt(va);
     if (!c || !img.IsInstructionStart(va)) return s;
     s.len = ExtentBefore(img, *c, va, known);
     s.hash = img.Hash(va, s.len).value_or(0);
-    s.leaf = depth == kCallDepth;
+    s.leaf = levels == 0;
     if (!s.leaf)
-        for (uint32_t t : img.ExternalTargets(va, s.len)) s.calls.push_back(SweepSig(img, known, t, depth + 1));
+        for (uint32_t t : img.ExternalTargets(va, s.len)) s.calls.push_back(SweepSig(img, known, t, levels - 1));
     return s;
 }
 
 Sig MakeSig(const Title& t, uint32_t va) {
     if (!t.img.IsInstructionStart(va))
         std::fprintf(stderr, "%s: %s is not on the linear sweep\n", t.cp.filename().string().c_str(), Hex(va).c_str());
-    Sig s = SweepSig(t.img, t.known, va, 0);
+    Sig s = SweepSig(t.img, t.known, va, kCallDepth);
     if (s.len) s.sec = t.img.CodeAt(va)->name;
     return s;
+}
+
+// keeps the hits that match on every level
+std::vector<uint32_t> DeepHits(const Image& img, const Sig& s, std::vector<uint32_t> hits) {
+    std::erase_if(hits, [&](uint32_t va) { return !img.CallsMatch(va, s, true); });
+    return hits;
+}
+
+// records one more level when that tells more of the hits apart
+void Deepen(const Title& t, uint32_t va, Sig& s, std::vector<uint32_t>& hits) {
+    Sig more = s;
+    more.calls = SweepSig(t.img, t.known, va, kCallDepth + 1).calls;
+    auto left = DeepHits(t.img, more, hits);
+    if (left.size() == hits.size()) return;
+    s = more;
+    hits = left;
 }
 
 // identical functions keep their place in link order
@@ -734,8 +796,8 @@ void RankSigs(const Title& t, std::map<std::string, Sig>& sigs, const std::map<s
     for (size_t i = 0; i < v.size(); i++) {
         auto& s = sigs[n[i]];
         s.deep = hits[i].size() > 1;
-        if (s.deep)
-            std::erase_if(hits[i], [&](uint32_t va) { return !img.CallsMatch(va, s, true); });
+        if (s.deep) hits[i] = DeepHits(img, s, hits[i]);
+        if (hits[i].size() > 1) Deepen(t, at.at(n[i]), s, hits[i]);
         auto it = std::find(hits[i].begin(), hits[i].end(), at.at(n[i]));
         if (it == hits[i].end()) {
             std::fprintf(stderr, "%s: %s does not match itself\n", t.cp.filename().string().c_str(), n[i].c_str());
@@ -767,6 +829,7 @@ std::map<std::string, uint32_t> SignSymbols(const Title& t, const std::set<std::
         sf.symbols[n] = MakeSig(t, va);
         sf.symbols[n].xtlid = id;
         if (sf.symbols[n].len) t.img.Trace(va, sf.symbols[n].len, sf.symbols[n]);
+        if (auto it = t.cfg.abi.find(n); it != t.cfg.abi.end()) sf.symbols[n].abi = it->second;
         fresh[n] = va;
         origin[n] = t.cp.filename().string();
     }
@@ -923,13 +986,15 @@ std::string SigFileText(SigFile& sf) {
         "# XDK library signatures read by xbe_symbols, written by xbe_symbols in sign mode. No library bytes stored.\n"
         "# [symbols] name = {sec, len, hash, calls, deep, count, nth}: hash of len bytes from the function start in\n"
         "# section sec, image addresses and rel32 targets masked; calls = [len, hash, calls] of each rel32 call or\n"
-        "# jump target outside it, in order, two levels deep; deep = lookalikes exist, so the callees' callees must\n"
-        "# match too; count and nth pick one of identical functions by link order; xtlid = its .XTLID export id,\n"
-        "# used when the bytes match nothing. {} = no signature, stays 0.\n"
+        "# jump target outside it, in order, two levels deep, three where two do not tell lookalikes apart;\n"
+        "# deep = lookalikes exist, so every level must match; count and nth pick one of identical\n"
+        "# functions by link order; xtlid = its .XTLID export id, used when the bytes match nothing. {} = no signature,\n"
+        "# stays 0.\n"
         "# k = its constants, sorted: immediates and displacements of instructions that do not use the stack, when\n"
         "# not an image address, a branch target or below 0x40; an address inside .text counts in a library section,\n"
         "# which holds no such pointer. ret = stack bytes its rets pop, regs = registers it reads before it writes\n"
         "# them. A function the bytes do not find is matched by k; ret and regs then show a changed convention.\n"
+        "# abi = where it takes each argument, for a config's [abi], when link time code moved them.\n"
         "# [anchors] functions only used to find data. [data] in = function, insn = instruction index, op = operand,\n"
         "# deref = offsets of the dwords then read in turn, for data behind a table, xtlid = the id .XTLID lists the\n"
         "# address under, used when in finds nothing.\n";
@@ -1048,7 +1113,7 @@ void ResolveHits(const std::vector<const Sig*>& v, const std::vector<std::string
     }
 }
 
-// one address claimed by several names: keep the one whose callees' callees also match
+// one address claimed by several names: keep the one that matches on every level
 void DropSharedClaims(const Image& img, const std::vector<const Sig*>& v, const std::vector<std::string>& n,
                       std::map<std::string, uint32_t>& found, std::vector<std::string>& report) {
     std::map<uint32_t, std::vector<size_t>> claims;
@@ -1084,6 +1149,57 @@ std::map<std::string, uint32_t> FindByBytes(const Image& img, SigFile& sf, std::
     return found;
 }
 
+bool LinkTimeCode(const xbe::Image& x) {
+    return std::any_of(x.libraries.begin(), x.libraries.end(), [](auto& l) { return l.name.ends_with("LTCG"); });
+}
+
+// every signature file but own; the ones with argument locations were signed from link time code titles
+std::vector<SigFile> LinkTimeSets(const fs::path& xdk, const fs::path& own) {
+    std::vector<fs::path> files;
+    std::error_code ec;
+    for (auto& e : fs::recursive_directory_iterator(xdk, ec))
+        if (e.path().extension() == ".toml" && e.path().filename() != "layout.toml" && e.path() != own)
+            files.push_back(e.path());
+    std::sort(files.begin(), files.end());
+    std::vector<SigFile> sets;
+    for (auto& p : files) {
+        SigFile s;
+        auto moved = [](auto& e) { return !e.second.abi.empty(); };
+        if (LoadSigs(p, s) && std::any_of(s.symbols.begin(), s.symbols.end(), moved)) sets.push_back(s);
+    }
+    return sets;
+}
+
+// Direct3D functions sf misses that another link time code set finds, their signatures and data recipes taken over
+void FindByLinkTimeSet(const Image& img, SigFile other, SigFile& sf, std::map<std::string, uint32_t>& found,
+                       std::vector<std::string>& report) {
+    auto foreign = [](auto& e) { return e.second.sec != "D3D"; };
+    std::erase_if(other.symbols, foreign);
+    std::erase_if(other.anchors, foreign);
+    std::set<uint32_t> taken;
+    for (auto& [k, va] : found) taken.insert(va);
+    std::vector<std::string> unused;
+    std::set<std::string> fresh;
+    for (auto& [k, va] : FindByBytes(img, other, unused)) {
+        bool anchor = other.anchors.count(k);
+        if (found.count(k) || taken.count(va) || (!anchor && !sf.names.count(k))) continue;
+        if (anchor) sf.anchors[k] = other.anchors[k];
+        else sf.symbols[k] = other.symbols[k];
+        found[k] = va;
+        fresh.insert(k);
+        if (!anchor) report.push_back("  " + k + " found by another link time code set at " + Hex(va));
+    }
+    for (auto& [k, d] : sf.data) {
+        // the old recipe counts instructions of the signature just replaced
+        if (fresh.count(d.in)) d.in.clear();
+        auto it = other.data.find(k);
+        if (found.count(d.in) || it == other.data.end() || !fresh.count(it->second.in)) continue;
+        uint32_t id = d.xtlid;
+        d = it->second;
+        d.xtlid = id;
+    }
+}
+
 // every [symbols] name: its address found by bytes, else by .XTLID, else 0
 std::map<std::string, uint32_t> NameSymbols(const Image& img, SigFile& sf,
                                             const std::map<std::string, uint32_t>& found,
@@ -1097,6 +1213,65 @@ std::map<std::string, uint32_t> NameSymbols(const Image& img, SigFile& sf,
                 report.push_back("  " + k + " found by .XTLID " + Hex(id));
             }
     return symbols;
+}
+
+// Direct3D's table of render state setters, in state order; the empty one has no host version
+const char* const kSetters[] = {
+    "PSTextureModes", "VertexBlend", "FogColor", "FillMode", "BackFillMode", "TwoSidedLighting", "NormalizeNormals",
+    "ZEnable", "StencilEnable", "StencilFail", "FrontFace", "CullMode", "TextureFactor", "", "LogicOp", "EdgeAntiAlias",
+    "MultiSampleAntiAlias", "MultiSampleMask", "MultiSampleMode", "MultiSampleRenderTargetMode", "ShadowFunc",
+    "LineWidth", "SampleAlpha", "Dxt1NoiseEnable", "YuvEnable", "OcclusionCullEnable", "StencilCullEnable",
+    "RopZCmpAlwaysRead", "RopZRead", "DoNotCullUncompressed"};
+
+// the setters a table of n entries holds, in order; early builds lack one state or two
+std::vector<std::string> SettersOf(size_t n) {
+    std::vector<std::string> r(std::begin(kSetters), std::end(kSetters));
+    if (n < r.size()) std::erase(r, "SampleAlpha");
+    if (n < r.size()) std::erase(r, "MultiSampleRenderTargetMode");
+    return r;
+}
+
+// runs of dwords in a Direct3D section that all point at aligned code in it, long enough for the setters
+std::vector<std::vector<uint32_t>> SetterTables(const Image& img) {
+    constexpr size_t kMinEntries = 20;  // no switch table has this many aligned targets
+    std::vector<std::vector<uint32_t>> tables;
+    for (auto& c : img.code) {
+        if (c.name != "D3D") continue;
+        std::vector<uint32_t> run;
+        for (uint32_t va = (c.va + 3) & ~3u; va - c.va < c.b.size(); va += 4) {
+            uint32_t v = 0;
+            if (img.x.Read32(va, v) && v - c.va < c.b.size() && v % kAlign == 0) {
+                run.push_back(v);
+                continue;
+            }
+            if (run.size() >= kMinEntries) tables.push_back(run);
+            run.clear();
+        }
+        if (run.size() >= kMinEntries) tables.push_back(run);
+    }
+    return tables;
+}
+
+// render state setters by their place in the table, unless a function found before says otherwise
+void FindSetters(const Image& img, std::map<std::string, uint32_t>& symbols, std::vector<std::string>& report) {
+    auto tables = SetterTables(img);
+    if (tables.size() != 1) return;
+    auto& table = tables[0];
+    auto names = SettersOf(table.size());
+    if (names.size() != table.size()) return;
+    std::map<std::string, uint32_t> found;
+    for (size_t i = 0; i < names.size(); i++) {
+        std::string k = "D3DDevice_SetRenderState_" + names[i];
+        auto it = symbols.find(k);
+        if (it == symbols.end()) continue;
+        if (it->second && it->second != table[i]) return;
+        if (!it->second) found[k] = table[i];
+    }
+    for (auto& [k, va] : symbols)
+        for (auto& [n, a] : found)
+            if (va == a) return;
+    for (auto& [k, va] : found) symbols[k] = va;
+    if (!found.empty()) report.push_back("  " + std::to_string(found.size()) + " render state setters found by their table");
 }
 
 // every known start, sorted, as a bound for function extents
@@ -1190,6 +1365,18 @@ std::set<std::string> Loose(const std::map<std::string, uint32_t>& symbols,
     return loose;
 }
 
+std::string Convention(const Sig& s) {
+    std::string r = s.regs ? "reads " + Regs(s.regs) : "reads no register";
+    for (size_t i = 0; i < s.ret.size(); i++) r += (i ? " or " : ", pops ") + std::to_string(s.ret[i]);
+    return r + (s.ret.empty() ? ", leaves by jump" : "");
+}
+
+// a function that leaves by jump does not tell its stack bytes
+bool SameConvention(const Sig& c, const Sig& reference) {
+    bool same_ret = c.ret == reference.ret || c.ret.empty() || reference.ret.empty();
+    return !reference.shape || (c.regs == reference.regs && same_ret);
+}
+
 // addresses of the missing symbols whose constants match one unclaimed start
 std::map<std::string, uint32_t> FindByConstants(const Image& img, SigFile& sf,
                                                 const std::map<std::string, uint32_t>& symbols,
@@ -1205,22 +1392,24 @@ std::map<std::string, uint32_t> FindByConstants(const Image& img, SigFile& sf,
     for (size_t i = 0; i < named.size(); i++) {
         auto& r = by_name[i];
         if (symbols.at(named[i]) || r.best < kAccept || r.best - r.next < kLead) continue;
-        uint32_t va = starts[sf.symbols[named[i]].sec][r.who].first;
+        const Sig& s = sf.symbols[named[i]];
+        auto& [va, shape] = starts[s.sec][r.who];
         // accepted only when the start's own best match is this name, by kLead too
         auto& rival = by_start[va];
         if (rival.who != i || rival.best - rival.next < kLead) continue;
-        matches[named[i]] = va;
         char b[16];
         std::snprintf(b, sizeof b, "%.2f", r.best);
-        report.push_back("  " + named[i] + " found by constants (" + b + ") at " + Hex(va));
+        std::string match = "by constants (" + std::string(b) + ") at " + Hex(va);
+        // only Direct3D comes link time compiled, any other function keeps its convention
+        if (s.sec != "D3D" && !SameConvention(shape, s)) {
+            report.push_back("  " + named[i] + " not taken " + match + ", it " + Convention(shape) +
+                             "; reference " + Convention(s));
+            continue;
+        }
+        matches[named[i]] = va;
+        report.push_back("  " + named[i] + " found " + match);
     }
     return matches;
-}
-
-std::string Convention(const Sig& s) {
-    std::string r = s.regs ? "reads " + Regs(s.regs) : "reads no register";
-    for (size_t i = 0; i < s.ret.size(); i++) r += (i ? " or " : ", pops ") + std::to_string(s.ret[i]);
-    return r + (s.ret.empty() ? ", leaves by jump" : "");
 }
 
 constexpr uint32_t kSlotBytes = 4;  // one stack argument
@@ -1233,7 +1422,7 @@ size_t ArgCount(const Sig& s) {
     return args;
 }
 
-// a different ret size or other entry registers than the reference: arguments moved
+// the reference's own argument locations; "?" where the ret size or entry registers differ from it
 std::map<std::string, std::string> CheckConventions(const Image& img, const std::vector<uint32_t>& bounds,
                                                     SigFile& sf, const std::map<std::string, uint32_t>& symbols,
                                                     const std::set<std::string>& loose,
@@ -1242,10 +1431,7 @@ std::map<std::string, std::string> CheckConventions(const Image& img, const std:
     for (auto& k : loose) {
         auto& s = sf.symbols[k];
         Sig c = ShapeAt(img, bounds, symbols.at(k));
-        // a function that leaves by jump does not tell its stack bytes
-        bool same_ret = c.ret == s.ret || c.ret.empty() || s.ret.empty();
-        bool same_convention = c.regs == s.regs && same_ret;
-        if (!s.shape || same_convention) continue;
+        if (SameConvention(c, s)) continue;
         size_t args = ArgCount(s);
         abi[k] = "[\"?\"";
         for (size_t i = 1; i < args; i++) abi[k] += ", \"?\"";
@@ -1255,6 +1441,8 @@ std::map<std::string, std::string> CheckConventions(const Image& img, const std:
         report.push_back("    " + k + " at " + Hex(symbols.at(k)) + " " + Convention(c) +
                          "; reference " + Convention(s));
     }
+    for (auto& [k, va] : symbols)
+        if (va && !sf.symbols[k].abi.empty()) abi.try_emplace(k, WriteLocations(sf.symbols[k].abi));
     return abi;
 }
 
@@ -1310,7 +1498,7 @@ void PrintScan(const xbe::Image& x, const std::map<std::string, uint32_t>& symbo
     if (!miss.empty())
         std::fprintf(stderr, "  missing (0, the host traps if the game calls one):%s\n", miss.c_str());
     for (auto& l : x.libraries)
-        if (l.name.size() > 4 && l.name.compare(l.name.size() - 4, 4, "LTCG") == 0)
+        if (l.name.ends_with("LTCG"))
             std::fprintf(stderr, "  %s is link time code generated: check the functions found by constants and the missing ones by hand\n", l.name.c_str());
 }
 
@@ -1332,7 +1520,9 @@ uint32_t Partitions(const Image& img) {
 std::string XbeTable(const fs::path& xbe_path, const xbe::Image& x, uint16_t build, const std::string& name,
                      uint32_t parts, const std::vector<std::string>& sections) {
     std::string s = "# Recompiler input for " + xbe_path.filename().string() + ", written by xbe_symbols\n\n[xbe]\n";
-    s += "path = \"assets/" + xbe_path.filename().string() + "\"\n";
+    // the folder the xbe was given in, so two games of one repository keep their own
+    std::string folder = xbe_path.parent_path().filename().string();
+    s += "path = \"" + (folder.empty() ? "assets" : folder) + "/" + xbe_path.filename().string() + "\"\n";
     s += "title = " + Hex(x.title_id) + "\nentry = " + Hex(x.entry) + "\nxdk = " + std::to_string(build) + "\n";
     s += "out = \"generated/" + name + "\"\n";
     s += "partitions = " + std::to_string(parts) + "\n";
@@ -1369,7 +1559,10 @@ int Scan(const fs::path& xbe_path, const fs::path& xdk, const fs::path& out, con
     img.Sweep(sections);
     std::vector<std::string> report;
     std::map<std::string, uint32_t> found = FindByBytes(img, sf, report);
+    if (LinkTimeCode(x))
+        for (auto& s : LinkTimeSets(xdk, dir / "signatures.toml")) FindByLinkTimeSet(img, s, sf, found, report);
     std::map<std::string, uint32_t> symbols = NameSymbols(img, sf, found, report);
+    FindSetters(img, symbols, report);
 
     // functions the bytes did not find: the unclaimed start whose constants are closest
     std::map<uint32_t, uint32_t> claimed = Claimed(sf, found, symbols);

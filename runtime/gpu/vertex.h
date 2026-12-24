@@ -40,6 +40,7 @@ struct Assembled {
     Topology topology = Topology::Triangles;
     bool strip = false;             // line or triangle strip, drawn as a strip
     bool pretransformed = false;    // FVF XYZRHW
+    uint64_t mesh = 0;              // the same for every pass over the same vertices
     uint64_t decode = 0;            // VertexDecode per register, 4 bits each
     std::array<VertexElement, 16> elements{};
     std::array<VertexBuffer, 16> buffers{};
@@ -51,6 +52,12 @@ struct Assembled {
     int32_t base_vertex = 0;
     std::array<std::vector<uint8_t>, 16> gathered;  // raw vertices copied in draw order when the indices are sparse
 };
+
+// D3DFVF: an FVF handle with position XYZRHW
+// Deadly Skies sets the reserved low bit on XYZRHW handles for its scene composite and HUD.
+inline bool Pretransformed(const State& s) {
+    return !(s.vs && !s.vs->program.empty()) && (s.vs_handle & 0xE) == 0x4;
+}
 
 // the FVF bits translated to the register layout the XDK's declarations use
 void FvfInputs(uint32_t fvf, VertexShader& out);

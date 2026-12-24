@@ -28,13 +28,9 @@ struct Target : TargetBase {
     D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
     Microsoft::WRL::ComPtr<ID3D12Resource> fb;  // copy read by draws that sample the target they render to
     D3D12_RESOURCE_STATES fb_state = D3D12_RESOURCE_STATE_COPY_DEST;
-    // MSAA twin (Renderer::msaa_): this target's multisampled draw surface, resolved into res when read
-    Microsoft::WRL::ComPtr<ID3D12Resource> ms;
-    uint32_t ms_view = 0;
-    D3D12_RESOURCE_STATES ms_state = D3D12_RESOURCE_STATE_COMMON;
-    bool ms_dirty = false;  // the twin has pixels res does not
-    bool ms_stale = true;   // the twin has no pixels of res yet, and fills from it before its first draw
-    uint32_t ms_samples = 1;  // the twin's sample count, 1 when there is none
+    uint64_t written = 0;  // the renderer's write count when last drawn or cleared
+    uint32_t samples = 1;  // above 1 on the screen sized targets under MSAA
+    float wscale = 0;      // a depth target's zparams.x from the last w buffer draw that wrote it, 0 when none has
 };
 
 // what the renderer lends an extension, on the render thread

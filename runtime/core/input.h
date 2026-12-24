@@ -13,6 +13,7 @@ struct Pad {
 
 void Init();  // window thread, before boot; the game code window starts it earlier
 void Pump();  // main thread only: refreshes SDL's device state, guest threads read it through Poll
+bool AnyController();  // one is connected
 uint16_t HeldOnAnyController();  // face buttons as XINPUT_GAMEPAD_A/B/X/Y masks, GameInfo::pad left out
 uint32_t HeldControls();  // every control (app::Control bits) held on any controller, GameInfo::pad left out
 void SwallowHeld();       // keep held buttons from the game until let go (the settings combo's own press)
