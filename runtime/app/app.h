@@ -121,7 +121,7 @@ void UpdateCursor();
 // a window of this process is in front (the game window, or a message box over it); any thread
 bool Foreground();
 bool OverlayOpen();
-void ToggleOverlay();        // the settings window (F1, or Back + Start on a pad)
+void ToggleOverlay();        // the settings window (F10, or L3 + R3 on a pad)
 void DrawOverlay(double fps);  // the fps counter and the settings window, inside the ImGui frame
 bool OverlayKey(uint16_t vk);  // a key binding this press: true when it took it (window thread)
 const char* KeyName(uint16_t vk);              // the settings file's name for a key, "" for none

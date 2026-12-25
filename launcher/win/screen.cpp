@@ -247,7 +247,7 @@ void GamePage(App& app, void* window, ImFont* heading, const Status& st, const s
         app.builder->SetPlayAtStart(app.play_at_start);
     TextIn(kDim, "Hold Shift as the launcher opens to stay in it. The launch option --play does the same for one "
                  "shortcut (a Steam shortcut, say).");
-    TextIn(kDim, "In the game: F1 opens the PC settings. Saves, settings and logs stay in the game's folder.");
+    TextIn(kDim, "In the game: F10 opens the PC settings. Saves, settings and logs stay in the game's folder.");
 }
 
 void MusicPage(App& app, void* window, ImFont* heading, const std::string& error, const std::string& done) {

@@ -196,16 +196,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (intptr_t result = 0; kGame.message && kGame.message(hwnd, msg, wp, lp, &result)) return result;
     // a key binding this press takes the key before ImGui sees it
     if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && !(lp & (1 << 30)) && OverlayOpen() && OverlayKey(uint16_t(wp))) return 0;
+    // F10 toggles the settings window; it arrives as a system key, so take both forms
+    if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && wp == VK_F10 && !(lp & (1 << 30))) {
+        if (OverlayKey(VK_F10)) return 0;  // a binding takes the press
+        ToggleOverlay();
+        return 0;
+    }
+    if (msg == WM_SYSKEYUP && wp == VK_F10) return 0;  // keep Windows' menu handling away from F10
     switch (msg) {
         case WM_TIMER:
             if (wp == kInputPumpTimer) input::Pump();
             break;
         case WM_KEYDOWN:
-            if (wp == VK_F1 && !(lp & (1 << 30))) {
-            if (OverlayKey(VK_F1)) return 0;  // a binding takes the press
-            ToggleOverlay();
-            return 0;
-        }
         if (wp == VK_F3) DumpThreads();
             if (wp == VK_F4 && !(lp & (1 << 30))) gpu::trace::g_toggle = true;  // not on key repeat
             // F5 saves the rolling buffer, Ctrl+F5 turns it on or off

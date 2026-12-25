@@ -20,7 +20,7 @@ namespace {
 std::mutex g_lock;
 bool g_sdl = false;
 SDL_Gamepad* g_pads[4] = {};
-// Back + Start held on a port: next to opening the settings window, the press stays from the game until let go
+// L3 + R3 held on a port: next to opening the settings window, the press stays from the game until let go
 uint32_t g_swallow[4] = {};
 uint32_t g_held_controls[4] = {};  // what each port is holding now (HeldControls reads the union)
 // the game asks for rumble by port; in the background the motors stop, and the last asked for starts again on return
@@ -177,7 +177,7 @@ Pad Poll(int port) {
         uint32_t from = s.pad_map[c];
         if (from < 16) mapped[c] = out[from];
     }
-    // Back + Start on a controller opens or closes the settings window, Start alone closes it; what was held then
+    // L3 + R3 on a controller opens or closes the settings window, either thumb alone closes it; what was held then
     // stays from the game until let go
     uint32_t held = 0;
     for (int c = 0; c < 24; c++) held |= uint32_t(out[c] >= 0.5f) << c;
@@ -185,8 +185,8 @@ Pad Poll(int port) {
         static std::atomic<uint32_t> last[4];
         g_held_controls[port] = held;
         uint32_t pressed = held & ~last[port].exchange(held);
-        constexpr uint32_t kStartBit = 1u << app::kCtrlStart, kBackBit = 1u << app::kCtrlBack;
-        if ((pressed & kStartBit) && ((held & kBackBit) || app::OverlayOpen())) {
+        constexpr uint32_t kThumbBits = (1u << app::kCtrlLeftThumb) | (1u << app::kCtrlRightThumb);
+        if ((pressed & kThumbBits) && ((held & kThumbBits) == kThumbBits || app::OverlayOpen())) {
             std::lock_guard lock(app::UiLock());
             app::ToggleOverlay();
             SwallowHeld();
@@ -230,7 +230,7 @@ uint32_t HeldControls() {
 }
 
 void SwallowHeld() {
-    for (auto& w : g_swallow) w = (1u << app::kCtrlStart) | (1u << app::kCtrlBack);
+    for (auto& w : g_swallow) w = (1u << app::kCtrlLeftThumb) | (1u << app::kCtrlRightThumb);
 }
 bool AnyController() { return SDL_HasGamepad(); }
 

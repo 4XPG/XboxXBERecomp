@@ -1,4 +1,4 @@
-// the in-game settings window, F1: display, graphics, the game's own options and controls. Changes are saved to the
+// the in-game settings window, F10: display, graphics, the game's own options and controls. Changes are saved to the
 // settings file at once; display mode, resolution and render scale apply at once, aspect at the next start.
 // A section list on the left and one full-width row per setting, in classic Steam's dark olive. Made for a controller:
 // LB/RB change section, up/down rows, left/right change a row's value, A presses, Y clears a binding, B or Start closes.
